@@ -1,0 +1,459 @@
+//! Structured error types and overflow-safe binary/text helpers for `rtsp`.
+
+/// Categorized error kinds across RTP/RTCP, H.264, SDP, RTSP, RTMP/AMF0, FLV, GB28181, and ONVIF.
+pub enum RtspErrorKind {
+	BufferTooSmall
+	TruncatedPacket
+	InvalidVersion
+	InvalidHeader
+	InvalidPadding
+	InvalidPayload
+	PayloadTooLarge
+	DepthExceeded
+	HeaderInjection
+	AuthFailed
+	ReplayDetected
+	InvalidState
+	UnsupportedMethod
+	InvalidSdp
+	InvalidRtmp
+	InvalidAmf
+	InvalidFlv
+	InvalidSip
+	InvalidXml
+	XxeDetected
+}
+
+def RtspErrorKind: Eq, ToString {
+	pub fun Eq(self, other: RtspErrorKind) -> Bool {
+		match self {
+			.BufferTooSmall => match other {
+				.BufferTooSmall => true
+				_ => false
+			}
+			.TruncatedPacket => match other {
+				.TruncatedPacket => true
+				_ => false
+			}
+			.InvalidVersion => match other {
+				.InvalidVersion => true
+				_ => false
+			}
+			.InvalidHeader => match other {
+				.InvalidHeader => true
+				_ => false
+			}
+			.InvalidPadding => match other {
+				.InvalidPadding => true
+				_ => false
+			}
+			.InvalidPayload => match other {
+				.InvalidPayload => true
+				_ => false
+			}
+			.PayloadTooLarge => match other {
+				.PayloadTooLarge => true
+				_ => false
+			}
+			.DepthExceeded => match other {
+				.DepthExceeded => true
+				_ => false
+			}
+			.HeaderInjection => match other {
+				.HeaderInjection => true
+				_ => false
+			}
+			.AuthFailed => match other {
+				.AuthFailed => true
+				_ => false
+			}
+			.ReplayDetected => match other {
+				.ReplayDetected => true
+				_ => false
+			}
+			.InvalidState => match other {
+				.InvalidState => true
+				_ => false
+			}
+			.UnsupportedMethod => match other {
+				.UnsupportedMethod => true
+				_ => false
+			}
+			.InvalidSdp => match other {
+				.InvalidSdp => true
+				_ => false
+			}
+			.InvalidRtmp => match other {
+				.InvalidRtmp => true
+				_ => false
+			}
+			.InvalidAmf => match other {
+				.InvalidAmf => true
+				_ => false
+			}
+			.InvalidFlv => match other {
+				.InvalidFlv => true
+				_ => false
+			}
+			.InvalidSip => match other {
+				.InvalidSip => true
+				_ => false
+			}
+			.InvalidXml => match other {
+				.InvalidXml => true
+				_ => false
+			}
+			.XxeDetected => match other {
+				.XxeDetected => true
+				_ => false
+			}
+		}
+	}
+
+	pub fun ToString(self) -> String {
+		match self {
+			.BufferTooSmall => "buffer_too_small"
+			.TruncatedPacket => "truncated_packet"
+			.InvalidVersion => "invalid_version"
+			.InvalidHeader => "invalid_header"
+			.InvalidPadding => "invalid_padding"
+			.InvalidPayload => "invalid_payload"
+			.PayloadTooLarge => "payload_too_large"
+			.DepthExceeded => "depth_exceeded"
+			.HeaderInjection => "header_injection"
+			.AuthFailed => "auth_failed"
+			.ReplayDetected => "replay_detected"
+			.InvalidState => "invalid_state"
+			.UnsupportedMethod => "unsupported_method"
+			.InvalidSdp => "invalid_sdp"
+			.InvalidRtmp => "invalid_rtmp"
+			.InvalidAmf => "invalid_amf"
+			.InvalidFlv => "invalid_flv"
+			.InvalidSip => "invalid_sip"
+			.InvalidXml => "invalid_xml"
+			.XxeDetected => "xxe_detected"
+		}
+	}
+}
+
+/// Structured error returned by `rtsp` protocol operations.
+pub struct RtspError {
+	pub kind: RtspErrorKind
+	pub message: String
+}
+
+def RtspError: ToString {
+	pub fun ToString(self) -> String {
+		self.message
+	}
+}
+
+pub fun NewRtspError(kind: RtspErrorKind, message: String) -> RtspError {
+	RtspError{ kind: kind; message: message }
+}
+
+/// Overflow-safe subtraction bounds check: verifies `[off .. off + need)` fits inside `[0 .. totalLen)`.
+@Inline
+pub fun HasBytes(totalLen: I64, off: I64, need: I64) -> Bool {
+	if off < 0 || need < 0 || totalLen < off {
+		return false
+	}
+	totalLen - off >= need
+}
+
+@Inline
+fun GetU16Be(buf: Slice[U8], off: I64) -> U16 {
+	((buf[off] as U16) << 8u16) | (buf[off + 1] as U16)
+}
+
+@Inline
+fun GetU24Be(buf: Slice[U8], off: I64) -> U32 {
+	((buf[off] as U32) << 16u32) | ((buf[off + 1] as U32) << 8u32) | (buf[off + 2] as U32)
+}
+
+@Inline
+fun GetU32Be(buf: Slice[U8], off: I64) -> U32 {
+	((buf[off] as U32) << 24u32) | ((buf[off + 1] as U32) << 16u32) |
+		((buf[off + 2] as U32) << 8u32) | (buf[off + 3] as U32)
+}
+
+@Inline
+fun GetU32Le(buf: Slice[U8], off: I64) -> U32 {
+	(buf[off] as U32) | ((buf[off + 1] as U32) << 8u32) | ((buf[off + 2] as U32) << 16u32) |
+		((buf[off + 3] as U32) << 24u32)
+}
+
+@Inline
+fun GetU64Be(buf: Slice[U8], off: I64) -> U64 {
+	((buf[off] as U64) << 56u64) | ((buf[off + 1] as U64) << 48u64) |
+		((buf[off + 2] as U64) << 40u64) | ((buf[off + 3] as U64) << 32u64) |
+		((buf[off + 4] as U64) << 24u64) | ((buf[off + 5] as U64) << 16u64) |
+		((buf[off + 6] as U64) << 8u64) | (buf[off + 7] as U64)
+}
+
+@Inline
+fun PutU16Be(dst: Slice[U8], off: I64, v: U16) {
+	dst[off] = ((v >> 8u16) & 0xFFu16) as U8
+	dst[off + 1] = (v & 0xFFu16) as U8
+}
+
+@Inline
+fun PutU24Be(dst: Slice[U8], off: I64, v: U32) {
+	dst[off] = ((v >> 16u32) & 0xFFu32) as U8
+	dst[off + 1] = ((v >> 8u32) & 0xFFu32) as U8
+	dst[off + 2] = (v & 0xFFu32) as U8
+}
+
+@Inline
+fun PutU32Be(dst: Slice[U8], off: I64, v: U32) {
+	dst[off] = ((v >> 24u32) & 0xFFu32) as U8
+	dst[off + 1] = ((v >> 16u32) & 0xFFu32) as U8
+	dst[off + 2] = ((v >> 8u32) & 0xFFu32) as U8
+	dst[off + 3] = (v & 0xFFu32) as U8
+}
+
+@Inline
+fun PutU32Le(dst: Slice[U8], off: I64, v: U32) {
+	dst[off] = (v & 0xFFu32) as U8
+	dst[off + 1] = ((v >> 8u32) & 0xFFu32) as U8
+	dst[off + 2] = ((v >> 16u32) & 0xFFu32) as U8
+	dst[off + 3] = ((v >> 24u32) & 0xFFu32) as U8
+}
+
+fun AppendU16Be(out: List[U8], v: U16) {
+	out.Push(((v >> 8u16) & 0xFFu16) as U8)
+	out.Push((v & 0xFFu16) as U8)
+}
+
+fun AppendU24Be(out: List[U8], v: U32) {
+	out.Push(((v >> 16u32) & 0xFFu32) as U8)
+	out.Push(((v >> 8u32) & 0xFFu32) as U8)
+	out.Push((v & 0xFFu32) as U8)
+}
+
+fun AppendU32Be(out: List[U8], v: U32) {
+	out.Push(((v >> 24u32) & 0xFFu32) as U8)
+	out.Push(((v >> 16u32) & 0xFFu32) as U8)
+	out.Push(((v >> 8u32) & 0xFFu32) as U8)
+	out.Push((v & 0xFFu32) as U8)
+}
+
+fun AppendU32Le(out: List[U8], v: U32) {
+	out.Push((v & 0xFFu32) as U8)
+	out.Push(((v >> 8u32) & 0xFFu32) as U8)
+	out.Push(((v >> 16u32) & 0xFFu32) as U8)
+	out.Push(((v >> 24u32) & 0xFFu32) as U8)
+}
+
+fun AppendU64Be(out: List[U8], v: U64) {
+	out.Push(((v >> 56u64) & 0xFFu64) as U8)
+	out.Push(((v >> 48u64) & 0xFFu64) as U8)
+	out.Push(((v >> 40u64) & 0xFFu64) as U8)
+	out.Push(((v >> 32u64) & 0xFFu64) as U8)
+	out.Push(((v >> 24u64) & 0xFFu64) as U8)
+	out.Push(((v >> 16u64) & 0xFFu64) as U8)
+	out.Push(((v >> 8u64) & 0xFFu64) as U8)
+	out.Push((v & 0xFFu64) as U8)
+}
+
+@Inline
+fun AppendSlice(out: List[U8], src: Slice[U8]) {
+	if src.Len() > 0 {
+		out.AppendSlice(src)
+	}
+}
+
+@Inline
+fun AppendStr(out: List[U8], s: String) {
+	let b = s.Bytes()
+	if b.Len() > 0 {
+		out.AppendSlice(b)
+	}
+}
+
+@Inline
+fun CopySliceInto(dst: Slice[U8], off: I64, src: Slice[U8]) -> Unit ! RtspError {
+	let n = src.Len()
+	if !HasBytes(dst.Len(), off, n) {
+		return .Err(NewRtspError(.BufferTooSmall, "rtsp: destination buffer too small"))
+	}
+	let d = dst[off..off + n]
+	var i: I64 = 0
+	for i < n {
+		d[i] = src[i]
+		i += 1
+	}
+	.Ok(.())
+}
+
+/// Returns `true` if `s` contains CR (`0x0D`), LF (`0x0A`), or NUL (`0x00`), which could cause
+/// RTSP/SIP/SDP header injection.
+pub fun HasCrlf(s: String) -> Bool {
+	let b = s.Bytes()
+	var i: I64 = 0
+	for i < b.Len() {
+		let c = b[i]
+		if c == 0x0Du8 || c == 0x0Au8 || c == 0x00u8 {
+			return true
+		}
+		i += 1
+	}
+	false
+}
+
+/// Encodes `data` into lowercase hexadecimal ASCII.
+pub fun HexLower(data: Slice[U8]) -> String {
+	let hex = "0123456789abcdef".Bytes()
+	let out = List[U8].WithCapacity(data.Len() * 2)
+	var i: I64 = 0
+	for i < data.Len() {
+		let b = data[i]
+		out.Push(hex[(b >> 4u8) as I64])
+		out.Push(hex[(b & 0x0Fu8) as I64])
+		i += 1
+	}
+	String.FromBytes(out.AsSlice())
+}
+
+/// Deterministic 64-bit FNV-1a hash helper.
+pub fun Fnv1a64(data: Slice[U8]) -> U64 {
+	var h: U64 = 14695981039346656037u64
+	var i: I64 = 0
+	for i < data.Len() {
+		h = (h ^ (data[i] as U64)) * 1099511628211u64
+		i += 1
+	}
+	h
+}
+
+/// Parses an unsigned decimal integer directly from a byte slice without allocating a String.
+fun ParseU64DecimalBytes(b: Slice[U8]) -> ?U64 {
+	if b.Len() == 0 || b.Len() > 20 {
+		return .None
+	}
+	var acc: U64 = 0u64
+	var i: I64 = 0
+	for i < b.Len() {
+		let c = b[i]
+		if c < b'0' || c > b'9' {
+			return .None
+		}
+		let d = (c - b'0') as U64
+		if acc > (18446744073709551615u64 - d) / 10u64 {
+			return .None
+		}
+		acc = acc * 10u64 + d
+		i += 1
+	}
+	.Some(acc)
+}
+
+/// Parses an unsigned decimal integer from ASCII bytes without overflow.
+fun ParseU64Decimal(s: String) -> ?U64 {
+	ParseU64DecimalBytes(s.Bytes())
+}
+
+/// Case-insensitive ASCII comparison between a raw byte slice and a constant string (zero allocs).
+fun EqSliceAsciiIgnoreCase(ab: Slice[U8], b: String) -> Bool {
+	let bb = b.Bytes()
+	if ab.Len() != bb.Len() {
+		return false
+	}
+	var i: I64 = 0
+	for i < ab.Len() {
+		var ca = ab[i]
+		var cb = bb[i]
+		if ca >= b'A' && ca <= b'Z' {
+			ca = ca + 32u8
+		}
+		if cb >= b'A' && cb <= b'Z' {
+			cb = cb + 32u8
+		}
+		if ca != cb {
+			return false
+		}
+		i += 1
+	}
+	true
+}
+
+/// Exact byte-slice equality against a string (zero allocs).
+fun EqSliceStr(ab: Slice[U8], b: String) -> Bool {
+	let bb = b.Bytes()
+	if ab.Len() != bb.Len() {
+		return false
+	}
+	var i: I64 = 0
+	for i < ab.Len() {
+		if ab[i] != bb[i] {
+			return false
+		}
+		i += 1
+	}
+	true
+}
+
+/// Parses an unsigned hexadecimal integer (up to 16 hex digits).
+fun ParseU64Hex(s: String) -> ?U64 {
+	let b = s.Bytes()
+	if b.Len() == 0 || b.Len() > 16 {
+		return .None
+	}
+	var acc: U64 = 0u64
+	var i: I64 = 0
+	for i < b.Len() {
+		let c = b[i]
+		var d: U64 = 0u64
+		if c >= b'0' && c <= b'9' {
+			d = (c - b'0') as U64
+		} else if c >= b'a' && c <= b'f' {
+			d = (c - b'a' + 10u8) as U64
+		} else if c >= b'A' && c <= b'F' {
+			d = (c - b'A' + 10u8) as U64
+		} else {
+			return .None
+		}
+		acc = (acc << 4u64) | d
+		i += 1
+	}
+	.Some(acc)
+}
+
+/// Case-insensitive ASCII equality check (zero allocations).
+fun EqAsciiIgnoreCase(a: String, b: String) -> Bool {
+	let ab = a.Bytes()
+	let bb = b.Bytes()
+	if ab.Len() != bb.Len() {
+		return false
+	}
+	var i: I64 = 0
+	for i < ab.Len() {
+		var ca = ab[i]
+		var cb = bb[i]
+		if ca >= b'A' && ca <= b'Z' {
+			ca = ca + 32u8
+		}
+		if cb >= b'A' && cb <= b'Z' {
+			cb = cb + 32u8
+		}
+		if ca != cb {
+			return false
+		}
+		i += 1
+	}
+	true
+}
+
+/// Trims ASCII spaces and tabs (`' '`, `'\t'`) from both ends of `s`.
+fun TrimAsciiSpace(s: String) -> String {
+	let b = s.Bytes()
+	var start: I64 = 0
+	var end: I64 = b.Len()
+	for start < end && (b[start] == b' ' || b[start] == b'\t' || b[start] == b'\r' || b[start] == b'\n') {
+		start += 1
+	}
+	for end > start && (b[end - 1] == b' ' || b[end - 1] == b'\t' || b[end - 1] == b'\r' || b[end - 1] == b'\n') {
+		end -= 1
+	}
+	String.FromBytes(b[start..end])
+}

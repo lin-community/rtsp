@@ -1,0 +1,109 @@
+@file:When(BuildTarget.IS_TEST)
+
+import std.testing
+
+@Bench
+fun BenchRtpParseBuild(b: ^testing.Bench) {
+	let pay = MakeZeroBuf(1200)
+	FillPattern(pay.AsSlice(), 0x1234u32)
+	let dst = MakeZeroBuf(1280)
+	let hdr = RtpHeader.New(96u8, 100u16, 90000u32, 0xCAFEBABEu32, true)
+	let pSl = pay.AsSlice()
+	let dSl = dst.AsSlice()
+	b.SetBytes(1212)
+	b.Iter { =>
+		let n = match WriteRtpPacketInto(hdr, pSl, dSl) {
+			.Ok(v) => v
+			.Err(_) => panic "rtp write failed"
+		}
+		let parsed = match ParseRtpPacket(dSl[0..n]) {
+			.Ok(h) => h
+			.Err(_) => panic "rtp parse failed"
+		}
+		b.Keep(parsed.payloadLen)
+	}
+}
+
+@Bench
+fun BenchH264FuAReassembly64KB(b: ^testing.Bench) {
+	let nalu = MakeZeroBuf(65536)
+	FillPattern(nalu.AsSlice(), 0x7777u32)
+	nalu[0] = 0x65u8
+	let frags = match FragmentH264FuA(nalu.AsSlice(), 1200) {
+		.Ok(f) => f
+		.Err(_) => panic "fua frag failed"
+	}
+	let dep = box H264Depacketizer.New()
+	let out = List[List[U8]].WithCapacity(4)
+	b.SetBytes(65536)
+	b.Iter { =>
+		out.Clear()
+		var seq: U16 = 0u16
+		var i: I64 = 0
+		for i < frags.Len() {
+			_ = match dep.FeedInto(seq, frags[i].AsSlice(), out) {
+				.Ok(_) => 0
+				.Err(_) => panic "fua feed failed"
+			}
+			seq = seq + 1u16
+			i += 1
+		}
+		b.Keep(out[0].Len())
+	}
+}
+
+@Bench
+fun BenchRtspRequestParse(b: ^testing.Bench) {
+	let raw = "SETUP rtsp://192.168.1.10:554/live/cam1/trackID=0 RTSP/1.0\r\nCSeq: 42\r\nUser-Agent: lin-iot-media-hub/0.1\r\nTransport: RTP/AVP/TCP;unicast;interleaved=0-1;ssrc=deadbeef\r\nSession: SESS99887766\r\n\r\n"
+	let rawList = List[U8].WithCapacity(raw.Bytes().Len())
+	AppendStr(rawList, raw)
+	let sl = rawList.AsSlice()
+	b.SetBytes(sl.Len())
+	b.Iter { =>
+		let req = match ParseRtspRequest(sl) {
+			.Ok(r) => r
+			.Err(_) => panic "rtsp parse failed"
+		}
+		b.Keep(req.cseq)
+	}
+}
+
+@Bench
+fun BenchRtmpChunkDemux16KB(b: ^testing.Bench) {
+	let pay = MakeZeroBuf(16384)
+	FillPattern(pay.AsSlice(), 0x9999u32)
+	let wire = match MuxRtmpMessage(6u32, 12345u32, RTMP_MSG_VIDEO, 1u32, pay.AsSlice(), 4096) {
+		.Ok(w) => w
+		.Err(_) => panic "rtmp mux failed"
+	}
+	let demux = box RtmpChunkDemuxer.New()
+	demux.SetChunkSize(4096)
+	let out = List[RtmpMessage].WithCapacity(4)
+	let wSl = wire.AsSlice()
+	b.SetBytes(16384)
+	b.Iter { =>
+		out.Clear()
+		let consumed = match demux.FeedInto(wSl, out) {
+			.Ok(n) => n
+			.Err(_) => panic "rtmp demux failed"
+		}
+		b.Keep(consumed)
+	}
+}
+
+@Bench
+fun BenchFlvTagMux(b: ^testing.Bench) {
+	let pay = MakeZeroBuf(4096)
+	FillPattern(pay.AsSlice(), 0x4444u32)
+	let dst = MakeZeroBuf(4200)
+	let pSl = pay.AsSlice()
+	let dSl = dst.AsSlice()
+	b.SetBytes(4096)
+	b.Iter { =>
+		let n = match WriteFlvTagInto(FLV_TAG_VIDEO, 33333u32, pSl, dSl) {
+			.Ok(v) => v
+			.Err(_) => panic "flv mux failed"
+		}
+		b.Keep(n)
+	}
+}

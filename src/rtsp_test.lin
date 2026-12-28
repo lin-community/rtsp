@@ -1,0 +1,818 @@
+@file:When(BuildTarget.IS_TEST)
+
+import std.testing
+
+fun FillPattern(buf: Slice[U8], seed: U32) {
+	var st = seed * 1664525u32 + 1013904223u32
+	var i: I64 = 0
+	for i < buf.Len() {
+		st = st * 1664525u32 + 1013904223u32
+		buf[i] = ((st >> 16u32) & 0xFFu32) as U8
+		i += 1
+	}
+}
+
+fun MakeZeroBuf(n: I64) -> List[U8] {
+	let out = List[U8].WithCapacity(n)
+	var i: I64 = 0
+	for i < n {
+		out.Push(0u8)
+		i += 1
+	}
+	out
+}
+
+fun BytesEq(a: Slice[U8], b: Slice[U8]) -> Bool {
+	if a.Len() != b.Len() {
+		return false
+	}
+	var i: I64 = 0
+	for i < a.Len() {
+		if a[i] != b[i] {
+			return false
+		}
+		i += 1
+	}
+	true
+}
+
+fun IsRtspErr[T](res: T ! RtspError, expected: RtspErrorKind) -> Bool {
+	match res {
+		.Ok(_) => false
+		.Err(e) => e.kind == expected
+	}
+}
+
+fun ExtractDigestNonce(challenge: String) -> String {
+	let idx = match challenge.IndexOf("nonce=\"") {
+		.Some(i) => i + 7
+		.None => panic "missing nonce in challenge"
+	}
+	let b = challenge.Bytes()
+	var end = idx
+	for end < b.Len() && b[end] != b'"' {
+		end += 1
+	}
+	String.FromBytes(b[idx..end])
+}
+
+@Test
+fun TestRtpRtcpH264FuAStapAAndGopCache(t: ^testing.Test) {
+	// 1) RTP with CSRC + padding round-trip
+	var hdr = RtpHeader.New(96u8, 4201u16, 90000u32, 0x11223344u32, true)
+	hdr.csrcCount = 2u8
+	hdr.csrcs[0] = 0xAABBCCDDu32
+	hdr.csrcs[1] = 0x55667788u32
+	hdr.padding = true
+	hdr.paddingLen = 4u8
+	let pay = MakeZeroBuf(20)
+	FillPattern(pay.AsSlice(), 0x101u32)
+	let pkt = match BuildRtpPacket(hdr, pay.AsSlice()) {
+		.Ok(b) => b
+		.Err(e) => panic e.message
+	}
+	t.Equal(pkt.Len(), 12 + 8 + 20 + 4)
+	let parsed = match ParseRtpPacket(pkt.AsSlice()) {
+		.Ok(h) => h
+		.Err(e) => panic e.message
+	}
+	t.Equal(parsed.payloadType, 96u8)
+	t.Equal(parsed.sequenceNumber, 4201u16)
+	t.Equal(parsed.timestamp, 90000u32)
+	t.Equal(parsed.ssrc, 0x11223344u32)
+	t.Assert(parsed.marker && parsed.padding)
+	t.Equal(parsed.csrcCount, 2u8)
+	t.Equal(parsed.csrcs[0], 0xAABBCCDDu32)
+	t.Equal(parsed.csrcs[1], 0x55667788u32)
+	t.Equal(parsed.paddingLen, 4u8)
+	let gotPay = match parsed.PayloadSlice(pkt.AsSlice()) {
+		.Ok(s) => s
+		.Err(e) => panic e.message
+	}
+	t.Assert(BytesEq(gotPay, pay.AsSlice()))
+
+	// 2) RTCP SR / RR / SDES / BYE / NACK / PLI round-trips
+	let sr = RtcpSr{
+		ssrc: 0x1234u32
+		ntpSec: 100u32
+		ntpFrac: 200u32
+		rtpTimestamp: 90000u32
+		packetCount: 50u32
+		octetCount: 40000u32
+	}
+	let srParsed = match ParseRtcpSr(BuildRtcpSr(sr).AsSlice()) {
+		.Ok(v) => v
+		.Err(e) => panic e.message
+	}
+	t.Equal(srParsed.ssrc, 0x1234u32)
+	t.Equal(srParsed.octetCount, 40000u32)
+
+	let rrBlocks = List[RtcpReportBlock].New()
+	rrBlocks.Push(RtcpReportBlock{
+		ssrc: 0x5678u32
+		fractionLost: 12u8
+		cumulativeLost: -5i32
+		highestSeq: 999u32
+		jitter: 42u32
+		lsr: 7u32
+		dlsr: 8u32
+	})
+	let rrBytes = match BuildRtcpRr(RtcpRr{ senderSsrc: 0x1111u32; blocks: rrBlocks }) {
+		.Ok(b) => b
+		.Err(e) => panic e.message
+	}
+	let rrParsed = match ParseRtcpRr(rrBytes.AsSlice()) {
+		.Ok(v) => v
+		.Err(e) => panic e.message
+	}
+	t.Equal(rrParsed.blocks.Len(), 1)
+	t.Equal(rrParsed.blocks[0].cumulativeLost, -5i32)
+
+	let sdesBytes = match BuildRtcpSdes(RtcpSdes{ ssrc: 0x2222u32; cname: "cam01@iot-media-hub" }) {
+		.Ok(b) => b
+		.Err(e) => panic e.message
+	}
+	let sdesParsed = match ParseRtcpSdes(sdesBytes.AsSlice()) {
+		.Ok(v) => v
+		.Err(e) => panic e.message
+	}
+	t.Equal(sdesParsed.cname, "cam01@iot-media-hub")
+
+	let byeSsrcs = List[U32].New()
+	byeSsrcs.Push(0x3333u32)
+	let byeBytes = match BuildRtcpBye(RtcpBye{ ssrcs: byeSsrcs; reason: "shutdown" }) {
+		.Ok(b) => b
+		.Err(e) => panic e.message
+	}
+	let byeParsed = match ParseRtcpBye(byeBytes.AsSlice()) {
+		.Ok(v) => v
+		.Err(e) => panic e.message
+	}
+	t.Equal(byeParsed.reason, "shutdown")
+	t.Equal(byeParsed.ssrcs[0], 0x3333u32)
+
+	let nackParsed = match ParseRtcpNack(BuildRtcpNack(RtcpNack{
+		senderSsrc: 1u32
+		mediaSsrc: 2u32
+		pid: 500u16
+		blp: 0x0005u16
+	}).AsSlice()) {
+		.Ok(v) => v
+		.Err(e) => panic e.message
+	}
+	t.Equal(nackParsed.pid, 500u16)
+	t.Equal(nackParsed.blp, 0x0005u16)
+
+	let pliParsed = match ParseRtcpPli(BuildRtcpPli(RtcpPli{ senderSsrc: 9u32; mediaSsrc: 10u32 }).AsSlice()) {
+		.Ok(v) => v
+		.Err(e) => panic e.message
+	}
+	t.Equal(pliParsed.mediaSsrc, 10u32)
+
+	// 3) H.264 64KB IDR FU-A round-trip + packet-loss recovery + STAP-A
+	let idr64k = MakeZeroBuf(65536)
+	FillPattern(idr64k.AsSlice(), 0xBEEFu32)
+	idr64k[0] = 0x65u8 // NRI=3, type=5 (IDR)
+	let frags = match FragmentH264FuA(idr64k.AsSlice(), 1200) {
+		.Ok(f) => f
+		.Err(e) => panic e.message
+	}
+	t.Assert(frags.Len() > 50)
+
+	var dep = H264Depacketizer.New()
+	var seq: U16 = 100u16
+	let recovered = List[List[U8]].New()
+	var i: I64 = 0
+	for i < frags.Len() {
+		_ = match dep.FeedInto(seq, frags[i].AsSlice(), recovered) {
+			.Ok(_) => 0
+			.Err(e) => panic e.message
+		}
+		seq = seq + 1u16
+		i += 1
+	}
+	t.Equal(recovered.Len(), 1)
+	t.Assert(BytesEq(recovered[0].AsSlice(), idr64k.AsSlice()))
+
+	// Simulate packet loss in middle of FU-A (drop fragment 2), then feed clean next IDR
+	let partialOut = List[List[U8]].New()
+	_ = match dep.FeedInto(200u16, frags[0].AsSlice(), partialOut) {
+		.Ok(_) => 0
+		.Err(e) => panic e.message
+	}
+	_ = match dep.FeedInto(201u16, frags[1].AsSlice(), partialOut) {
+		.Ok(_) => 0
+		.Err(e) => panic e.message
+	}
+	// Skip seq 202 (frags[2]) -> feed seq 203 (frags[3]) -> triggers clean drop
+	_ = match dep.FeedInto(203u16, frags[3].AsSlice(), partialOut) {
+		.Ok(_) => 0
+		.Err(e) => panic e.message
+	}
+	t.Equal(partialOut.Len(), 0)
+	t.Assert(dep.DroppedIncomplete() >= 1)
+
+	// STAP-A containing SPS (0x67...) + PPS (0x68...)
+	let stap = List[U8].New()
+	stap.Push(H264_NALU_STAP_A)
+	AppendU16Be(stap, 4u16)
+	stap.Push(0x67u8)
+	stap.Push(0x42u8)
+	stap.Push(0x00u8)
+	stap.Push(0x1Eu8)
+	AppendU16Be(stap, 3u16)
+	stap.Push(0x68u8)
+	stap.Push(0xCEu8)
+	stap.Push(0x3Cu8)
+	let stapOut = match dep.Feed(300u16, stap.AsSlice()) {
+		.Ok(v) => v
+		.Err(e) => panic e.message
+	}
+	t.Equal(stapOut.Len(), 2)
+	t.Equal(stapOut[0][0], 0x67u8)
+	t.Equal(stapOut[1][0], 0x68u8)
+
+	// 4) Bounded GopCache instant-playback rotation
+	var gop = GopCache.New()
+	_ = match gop.PushNalu(0u32, stapOut[0].AsSlice()) {
+		.Ok(_) => 0
+		.Err(e) => panic e.message
+	}
+	_ = match gop.PushNalu(0u32, stapOut[1].AsSlice()) {
+		.Ok(_) => 0
+		.Err(e) => panic e.message
+	}
+	t.Equal(gop.Sps().Len(), 4)
+	t.Equal(gop.Pps().Len(), 3)
+
+	// Delta frame before first IDR is ignored
+	var pFrame: Array[U8, 8] = Array.Zero()
+	pFrame[0] = 0x41u8 // non-IDR slice
+	let pushedPre = match gop.PushNalu(3000u32, pFrame.AsSlice()) {
+		.Ok(v) => v
+		.Err(e) => panic e.message
+	}
+	t.Assert(!pushedPre)
+	t.Equal(gop.FrameCount(), 0)
+
+	// First IDR starts GOP, followed by P-frame
+	_ = match gop.PushNalu(6000u32, idr64k.AsSlice()) {
+		.Ok(_) => 0
+		.Err(e) => panic e.message
+	}
+	_ = match gop.PushNalu(9000u32, pFrame.AsSlice()) {
+		.Ok(_) => 0
+		.Err(e) => panic e.message
+	}
+	t.Equal(gop.FrameCount(), 2)
+	t.Equal(gop.TotalBytes(), 65536 + 8)
+
+	// Second IDR rotates GOP cleanly back to 1 frame
+	_ = match gop.PushNalu(96000u32, idr64k.AsSlice()) {
+		.Ok(_) => 0
+		.Err(e) => panic e.message
+	}
+	t.Equal(gop.FrameCount(), 1)
+	t.Equal(gop.TotalBytes(), 65536)
+}
+
+@Test
+fun TestSdpRoundTripAndLimits(t: ^testing.Test) {
+	let sdpText = "v=0\r\no=- 12345 1 IN IP4 127.0.0.1\r\ns=LiveCam\r\nc=IN IP4 0.0.0.0\r\nt=0 0\r\nm=video 0 RTP/AVP 96\r\na=rtpmap:96 H264/90000\r\na=fmtp:96 packetization-mode=1; sprop-parameter-sets=Z0IAHukBQHsg,aM4xUg==\r\na=control:trackID=0\r\na=recvonly\r\ny=0100000001\r\n"
+	let parsed = match ParseSdp(sdpText) {
+		.Ok(s) => s
+		.Err(e) => panic e.message
+	}
+	t.Equal(parsed.sessionName, "LiveCam")
+	t.Equal(parsed.ssrcTag, "0100000001")
+	t.Equal(parsed.media.Len(), 1)
+	t.Equal(parsed.media[0].mediaType, "video")
+	t.Equal(parsed.media[0].control, "trackID=0")
+	t.Equal(parsed.media[0].direction, "recvonly")
+	t.Equal(parsed.media[0].rtpMaps.Len(), 1)
+	t.Equal(parsed.media[0].rtpMaps[0].encoding, "H264")
+	t.Equal(parsed.media[0].rtpMaps[0].clockRate, 90000u32)
+	t.Equal(parsed.media[0].spropParameterSets, "Z0IAHukBQHsg,aM4xUg==")
+
+	let formatted = match FormatSdp(parsed) {
+		.Ok(s) => s
+		.Err(e) => panic e.message
+	}
+	let reparsed = match ParseSdp(formatted) {
+		.Ok(s) => s
+		.Err(e) => panic e.message
+	}
+	t.Equal(reparsed.media[0].spropParameterSets, "Z0IAHukBQHsg,aM4xUg==")
+
+	// Reject SDP CRLF injection and missing v=0
+	let badSess = SdpSession.New("- 1 1 IN IP4 127.0.0.1", "Evil\r\nm=audio 9 RTP/AVP 0")
+	t.Assert(IsRtspErr(FormatSdp(badSess), .HeaderInjection))
+	t.Assert(IsRtspErr(ParseSdp("s=NoVersion\r\n"), .InvalidSdp))
+	t.Assert(IsRtspErr(ParseSdp("v=1\r\n"), .InvalidVersion))
+}
+
+@Test
+fun TestRtspLifecycleInterleavedAndDigestAntiReplay(t: ^testing.Test) {
+	// 1) MD5 canonical RFC 1321 vectors
+	t.Equal(HexLower(Md5("".Bytes()).AsSlice()), "d41d8cd98f00b204e9800998ecf8427e")
+	t.Equal(HexLower(Md5("abc".Bytes()).AsSlice()), "900150983cd24fb0d6963f7d28e17f72")
+
+	// 2) Digest SHA-256 + anti-replay nc enforcement + legacy MD5
+	var auth = DigestAuthenticator.New("iot-media-hub", "super-secret-key-32bytes!".Bytes())
+	let uri = "rtsp://192.168.1.10:554/live/cam1"
+
+	// SHA-256 challenge
+	let chSha = auth.IssueChallenge(.Sha256)
+	let nonceSha = ExtractDigestNonce(chSha)
+	let resp1 = ComputeDigestResponse(
+		.Sha256,
+		"admin",
+		"iot-media-hub",
+		"pass123",
+		"DESCRIBE",
+		uri,
+		nonceSha,
+		"00000001",
+		"cn1",
+		"auth",
+	)
+	let hdr1 = #"Digest username="admin", realm="iot-media-hub", nonce="$#{nonceSha}", uri="$#{uri}", response="$#{resp1}", qop=auth, nc=00000001, cnonce="cn1""#
+	_ = match auth.VerifyAuthorization(hdr1, "admin", "pass123", "DESCRIBE", uri) {
+		.Ok(_) => 0
+		.Err(e) => panic e.message
+	}
+
+	// Exact replay with nc=00000001 MUST be rejected with ReplayDetected!
+	t.Assert(IsRtspErr(auth.VerifyAuthorization(hdr1, "admin", "pass123", "DESCRIBE", uri), .ReplayDetected))
+
+	// Monotonic nc=00000002 succeeds!
+	let resp2 = ComputeDigestResponse(
+		.Sha256,
+		"admin",
+		"iot-media-hub",
+		"pass123",
+		"SETUP",
+		uri,
+		nonceSha,
+		"00000002",
+		"cn2",
+		"auth",
+	)
+	let hdr2 = #"Digest username="admin", realm="iot-media-hub", nonce="$#{nonceSha}", uri="$#{uri}", response="$#{resp2}", qop=auth, nc=00000002, cnonce="cn2""#
+	_ = match auth.VerifyAuthorization(hdr2, "admin", "pass123", "SETUP", uri) {
+		.Ok(_) => 0
+		.Err(e) => panic e.message
+	}
+
+	// Rollback nc=00000001 still blocked as ReplayDetected!
+	t.Assert(IsRtspErr(auth.VerifyAuthorization(hdr1, "admin", "pass123", "DESCRIBE", uri), .ReplayDetected))
+
+	// Wrong password with fresh nc=00000003 rejected with AuthFailed
+	let badResp = ComputeDigestResponse(
+		.Sha256,
+		"admin",
+		"iot-media-hub",
+		"wrong",
+		"PLAY",
+		uri,
+		nonceSha,
+		"00000003",
+		"cn3",
+		"auth",
+	)
+	let badHdr = #"Digest username="admin", realm="iot-media-hub", nonce="$#{nonceSha}", uri="$#{uri}", response="$#{badResp}", qop=auth, nc=00000003, cnonce="cn3""#
+	t.Assert(IsRtspErr(auth.VerifyAuthorization(badHdr, "admin", "pass123", "PLAY", uri), .AuthFailed))
+
+	// Legacy IP-camera MD5 Digest
+	let chMd5 = auth.IssueChallenge(.Md5)
+	let nonceMd5 = ExtractDigestNonce(chMd5)
+	let md5Resp = ComputeDigestResponse(
+		.Md5,
+		"cam",
+		"iot-media-hub",
+		"legacy",
+		"DESCRIBE",
+		uri,
+		nonceMd5,
+		"00000001",
+		"c0",
+		"auth",
+	)
+	let md5Hdr = #"Digest username="cam", realm="iot-media-hub", nonce="$#{nonceMd5}", uri="$#{uri}", response="$#{md5Resp}", qop=auth, nc=00000001, cnonce="c0""#
+	_ = match auth.VerifyAuthorization(md5Hdr, "cam", "legacy", "DESCRIBE", uri) {
+		.Ok(_) => 0
+		.Err(e) => panic e.message
+	}
+	t.Assert(IsRtspErr(auth.VerifyAuthorization(md5Hdr, "cam", "legacy", "DESCRIBE", uri), .ReplayDetected))
+	auth.Close()
+
+	// 3) Full Sans-IO RTSP 1.0 lifecycle + wire round-trip + TCP `$` interleaved frame
+	let sdp = "v=0\r\no=- 1 1 IN IP4 127.0.0.1\r\ns=Cam1\r\nt=0 0\r\nm=video 0 RTP/AVP 96\r\na=control:track0\r\n"
+	var sess = RtspServerSession.New("SESS998877", sdp)
+	t.Assert(sess.state == .Init)
+
+	let optWire = match FormatRtspRequest(RtspRequest.New(.Options, uri, 1u32)) {
+		.Ok(s) => s
+		.Err(e) => panic e.message
+	}
+	let optReq = match ParseRtspRequest(optWire.Bytes()) {
+		.Ok(r) => r
+		.Err(e) => panic e.message
+	}
+	let optResp = match sess.HandleRequest(optReq) {
+		.Ok(r) => r
+		.Err(e) => panic e.message
+	}
+	t.Equal(optResp.statusCode, 200u16)
+
+	let descResp = match sess.HandleRequest(RtspRequest.New(.Describe, uri, 2u32)) {
+		.Ok(r) => r
+		.Err(e) => panic e.message
+	}
+	let descWire = match FormatRtspResponse(descResp) {
+		.Ok(s) => s
+		.Err(e) => panic e.message
+	}
+	let descParsed = match ParseRtspResponse(descWire.Bytes()) {
+		.Ok(r) => r
+		.Err(e) => panic e.message
+	}
+	t.Equal(String.FromBytes(descParsed.body.AsSlice()), sdp)
+
+	var setupReq = RtspRequest.New(.Setup, "${uri}/track0", 3u32)
+	setupReq.transport = "RTP/AVP/TCP;unicast;interleaved=0-1;ssrc=deadbeef"
+	let setupResp = match sess.HandleRequest(setupReq) {
+		.Ok(r) => r
+		.Err(e) => panic e.message
+	}
+	t.Assert(sess.state == .Ready)
+	t.Equal(setupResp.session, "SESS998877")
+	t.Assert(sess.lastTransport.isTcp && sess.lastTransport.hasSsrc && sess.lastTransport.ssrc == 0xDEADBEEFu32)
+
+	var playReq = RtspRequest.New(.Play, uri, 4u32)
+	playReq.session = "SESS998877"
+	playReq.range = "npt=0.000-"
+	_ = match sess.HandleRequest(playReq) {
+		.Ok(r) => r
+		.Err(e) => panic e.message
+	}
+	t.Assert(sess.state == .Playing)
+
+	var pauseReq = RtspRequest.New(.Pause, uri, 5u32)
+	pauseReq.session = "SESS998877"
+	_ = match sess.HandleRequest(pauseReq) {
+		.Ok(r) => r
+		.Err(e) => panic e.message
+	}
+	t.Assert(sess.state == .Ready)
+
+	var tdReq = RtspRequest.New(.Teardown, uri, 6u32)
+	tdReq.session = "SESS998877"
+	_ = match sess.HandleRequest(tdReq) {
+		.Ok(r) => r
+		.Err(e) => panic e.message
+	}
+	t.Assert(sess.state == .Closed)
+
+	// TCP `$` interleaved frame round-trip
+	let ilBuf: Array[U8, 32] = Array.Zero()
+	let rtpBytes = "RTP_PAYLOAD".Bytes()
+	let ilLen = match WriteInterleavedFrameInto(0u8, rtpBytes, ilBuf.AsSlice()) {
+		.Ok(n) => n
+		.Err(e) => panic e.message
+	}
+	let ilParsed = match ParseInterleavedFrame(ilBuf.AsSlice()[0..ilLen]) {
+		.Ok(f) => f
+		.Err(e) => panic e.message
+	}
+	t.Equal(ilParsed.channel, 0u8)
+	t.Assert(BytesEq(ilBuf.AsSlice()[ilParsed.payloadOffset..ilParsed.payloadOffset + ilParsed.payloadLen], rtpBytes))
+}
+
+@Test
+fun TestRtmpHandshakeAmf0ChunksAndFlvMux(t: ^testing.Test) {
+	// 1) RTMP 1.0 handshake round-trip + tamper reject
+	var hs = RtmpServerHandshake.New()
+	let c0c1 = BuildRtmpC0C1(1000u32, 0x1111u32)
+	let s0s1s2 = match hs.ProcessC0C1(c0c1.AsSlice(), 2000u32, 0x2222u32) {
+		.Ok(b) => b
+		.Err(e) => panic e.message
+	}
+	t.Equal(s0s1s2.Len(), 3073)
+	let c2 = match BuildRtmpC2FromS0S1S2(s0s1s2.AsSlice()) {
+		.Ok(b) => b
+		.Err(e) => panic e.message
+	}
+	_ = match hs.ProcessC2(c2.AsSlice()) {
+		.Ok(_) => 0
+		.Err(e) => panic e.message
+	}
+	t.Assert(hs.state == .Done)
+
+	// Tampered C2 fails
+	var hsBad = RtmpServerHandshake.New()
+	let s2 = match hsBad.ProcessC0C1(c0c1.AsSlice(), 2000u32, 0x3333u32) {
+		.Ok(b) => b
+		.Err(e) => panic e.message
+	}
+	let c2Bad = match BuildRtmpC2FromS0S1S2(s2.AsSlice()) {
+		.Ok(b) => b
+		.Err(e) => panic e.message
+	}
+	c2Bad[100] = c2Bad[100] ^ 0xFFu8
+	t.Assert(IsRtspErr(hsBad.ProcessC2(c2Bad.AsSlice()), .InvalidRtmp))
+
+	// 2) AMF0 round-trip (connect command with Object + StrictArray + ECMAArray + Number + Bool + Null)
+	let amfBuf = List[U8].New()
+	_ = match EncodeAmf0(.StringVal("connect"), amfBuf) {
+		.Ok(_) => 0
+		.Err(e) => panic e.message
+	}
+	_ = match EncodeAmf0(.Number(1.0), amfBuf) {
+		.Ok(_) => 0
+		.Err(e) => panic e.message
+	}
+	let props = List[Amf0Prop].New()
+	props.Push(Amf0Prop{ key: "app"; value: .StringVal("live") })
+	props.Push(Amf0Prop{ key: "fpad"; value: .Boolean(false) })
+	props.Push(Amf0Prop{ key: "audioCodecs"; value: .Number(3191.0) })
+	let arrItems = List[Amf0Value].New()
+	arrItems.Push(.Number(42.0))
+	arrItems.Push(.Null)
+	props.Push(Amf0Prop{ key: "extra"; value: .StrictArray(arrItems) })
+	_ = match EncodeAmf0(.Object(props), amfBuf) {
+		.Ok(_) => 0
+		.Err(e) => panic e.message
+	}
+
+	let r0 = match DecodeAmf0(amfBuf.AsSlice(), 0) {
+		.Ok(r) => r
+		.Err(e) => panic e.message
+	}
+	match r0.value {
+		.StringVal(s) => t.Equal(s, "connect")
+		_ => panic "expected StringVal"
+	}
+	let r1 = match DecodeAmf0(amfBuf.AsSlice(), r0.nextOffset) {
+		.Ok(r) => r
+		.Err(e) => panic e.message
+	}
+	match r1.value {
+		.Number(v) => t.Assert(v == 1.0)
+		_ => panic "expected Number"
+	}
+	let r2 = match DecodeAmf0(amfBuf.AsSlice(), r1.nextOffset) {
+		.Ok(r) => r
+		.Err(e) => panic e.message
+	}
+	t.Equal(r2.nextOffset, amfBuf.Len())
+	match r2.value {
+		.Object(ps) => {
+			t.Equal(ps.Len(), 4)
+			t.Equal(ps[0].key, "app")
+		}
+		_ => panic "expected Object"
+	}
+
+	// 3) RTMP Chunk Stream SetChunkSize clamping + 16KB video chunk demux + partial feed
+	var demux = RtmpChunkDemuxer.New()
+	let scsPay = List[U8].New()
+	AppendU32Be(scsPay, 4096u32)
+	let scsWire = match MuxRtmpMessage(2u32, 0u32, RTMP_MSG_SET_CHUNK_SIZE, 0u32, scsPay.AsSlice(), 128) {
+		.Ok(b) => b
+		.Err(e) => panic e.message
+	}
+	let video16k = MakeZeroBuf(16384)
+	FillPattern(video16k.AsSlice(), 0x5555u32)
+	let vidWire = match MuxRtmpMessage(6u32, 0x01020304u32, RTMP_MSG_VIDEO, 1u32, video16k.AsSlice(), 4096) {
+		.Ok(b) => b
+		.Err(e) => panic e.message
+	}
+	let stream = List[U8].WithCapacity(scsWire.Len() + vidWire.Len())
+	AppendSlice(stream, scsWire.AsSlice())
+	AppendSlice(stream, vidWire.AsSlice())
+
+	// Feed partial first half, then full remaining bytes
+	let msgs = List[RtmpMessage].New()
+	let c1Consumed = match demux.FeedInto(stream.AsSlice()[0..100], msgs) {
+		.Ok(n) => n
+		.Err(e) => panic e.message
+	}
+	t.Equal(demux.chunkSize, 4096)
+	let c2Consumed = match demux.FeedInto(stream.AsSlice()[c1Consumed..stream.Len()], msgs) {
+		.Ok(n) => n
+		.Err(e) => panic e.message
+	}
+	t.Equal(c1Consumed + c2Consumed, stream.Len())
+	t.Equal(msgs.Len(), 2)
+	t.Equal(msgs[1].msgType, RTMP_MSG_VIDEO)
+	t.Equal(msgs[1].timestamp, 0x01020304u32)
+	t.Assert(BytesEq(msgs[1].payload.AsSlice(), video16k.AsSlice()))
+
+	// SetChunkSize clamp checks
+	demux.SetChunkSize(16)
+	t.Equal(demux.chunkSize, RTMP_MIN_CHUNK_SIZE)
+	demux.SetChunkSize(999999)
+	t.Equal(demux.chunkSize, RTMP_MAX_CHUNK_SIZE)
+
+	// 4) HTTP-FLV header + extended-timestamp tag round-trip
+	let flvBuf = MakeZeroBuf(128)
+	let hLen = match WriteFlvHeaderInto(true, true, flvBuf.AsSlice()) {
+		.Ok(n) => n
+		.Err(e) => panic e.message
+	}
+	t.Equal(hLen, 13)
+	t.Equal(flvBuf[0], b'F')
+	t.Equal(flvBuf[4], 0x05u8)
+	let flvPay = "FLV_VIDEO_FRAME".Bytes()
+	let tLen = match WriteFlvTagInto(FLV_TAG_VIDEO, 0x02030405u32, flvPay, flvBuf.AsSlice()[13..128]) {
+		.Ok(n) => n
+		.Err(e) => panic e.message
+	}
+	let parsedTag = match ParseFlvTag(flvBuf.AsSlice()[13..13 + tLen]) {
+		.Ok(v) => v
+		.Err(e) => panic e.message
+	}
+	t.Equal(parsedTag.tagType, FLV_TAG_VIDEO)
+	t.Equal(parsedTag.timestampMs, 0x02030405u32)
+	t.Equal(parsedTag.payloadLen, flvPay.Len())
+	t.Assert(BytesEq(flvBuf.AsSlice()[13 + parsedTag.payloadOffset..13 + parsedTag.payloadOffset + parsedTag.payloadLen], flvPay))
+}
+
+@Test
+fun TestGb28181SipAndOnvifWsDiscovery(t: ^testing.Test) {
+	// 1) GB/T 28181 INVITE with SDP y= SSRC + MESSAGE Keepalive/Catalog
+	let gbSdp = match BuildGbInviteSdp("34020000001320000001", "192.168.1.50", 30000u16, "0100000001") {
+		.Ok(s) => s
+		.Err(e) => panic e.message
+	}
+	let parsedGbSdp = match ParseSdp(gbSdp) {
+		.Ok(s) => s
+		.Err(e) => panic e.message
+	}
+	t.Equal(parsedGbSdp.ssrcTag, "0100000001")
+
+	var inv = SipRequest.New(
+		.Invite,
+		"sip:34020000001320000001@192.168.1.100:5060",
+		"SIP/2.0/UDP 192.168.1.50:5060;rport;branch=z9hG4bK123",
+		"<sip:34020000002000000001@3402000000>;tag=111",
+		"<sip:34020000001320000001@3402000000>",
+		"call-001@192.168.1.50",
+		"20 INVITE",
+	)
+	inv.contentType = "APPLICATION/SDP"
+	inv.body = gbSdp
+	let invWire = match FormatSipRequest(inv) {
+		.Ok(s) => s
+		.Err(e) => panic e.message
+	}
+	let invParsed = match ParseSipRequest(invWire.Bytes()) {
+		.Ok(r) => r
+		.Err(e) => panic e.message
+	}
+	t.Assert(invParsed.method == .Invite)
+	t.Equal(invParsed.callId, "call-001@192.168.1.50")
+	t.Equal(invParsed.body, gbSdp)
+
+	let kaXml = BuildGbKeepaliveXml(42u32, #"cam<1>&"test""#, "OK")
+	t.Assert(match kaXml.IndexOf("cam&lt;1&gt;&amp;&quot;test&quot;") {
+		.Some(_) => true
+		.None => false
+	})
+	let catXml = BuildGbCatalogQueryXml(43u32, "34020000001320000001")
+	t.Assert(match catXml.IndexOf("<CmdType>Catalog</CmdType>") {
+		.Some(_) => true
+		.None => false
+	})
+
+	// 2) ONVIF WS-Discovery Probe / ProbeMatches + strict XXE rejection
+	let probe = match BuildOnvifProbe("msg-1") {
+		.Ok(s) => s
+		.Err(e) => panic e.message
+	}
+	t.Assert(match probe.IndexOf("NetworkVideoTransmitter") {
+		.Some(_) => true
+		.None => false
+	})
+
+	let pm = match BuildOnvifProbeMatch(
+		"msg-2",
+		"msg-1",
+		"12345678-aaaa-bbbb-cccc-001122334455",
+		"http://192.168.1.64:80/onvif/device_service",
+	) {
+		.Ok(s) => s
+		.Err(e) => panic e.message
+	}
+	let dev = match ParseOnvifProbeMatch(pm) {
+		.Ok(d) => d
+		.Err(e) => panic e.message
+	}
+	t.Equal(dev.uuid, "12345678-aaaa-bbbb-cccc-001122334455")
+	t.Equal(dev.xaddr, "http://192.168.1.64:80/onvif/device_service")
+
+	// Strict XXE rejection
+	let xxe1 = #"<?xml version="1.0"?><!DOCTYPE foo [<!ENTITY xxe SYSTEM "file:///etc/passwd">]><e:Envelope><w:Address>urn:uuid:1</w:Address><d:XAddrs>&xxe;</d:XAddrs></e:Envelope>"#
+	t.Assert(IsRtspErr(ParseOnvifProbeMatch(xxe1), .XxeDetected))
+	let xxe2 = "<!DoCtYpE html><w:Address>a</w:Address><d:XAddrs>b</d:XAddrs>"
+	t.Assert(IsRtspErr(ParseOnvifProbeMatch(xxe2), .XxeDetected))
+}
+
+@Test
+fun TestAdversarialSecurityAndBounds(t: ^testing.Test) {
+	// 1) Truncated RTP lengths 0, 1, 7, 11, 12
+	let buf = MakeZeroBuf(16)
+	buf[0] = 0x80u8 // V=2
+	t.Assert(IsRtspErr(ParseRtpPacket(buf.AsSlice()[0..0]), .TruncatedPacket))
+	t.Assert(IsRtspErr(ParseRtpPacket(buf.AsSlice()[0..1]), .TruncatedPacket))
+	t.Assert(IsRtspErr(ParseRtpPacket(buf.AsSlice()[0..7]), .TruncatedPacket))
+	t.Assert(IsRtspErr(ParseRtpPacket(buf.AsSlice()[0..11]), .TruncatedPacket))
+	_ = match ParseRtpPacket(buf.AsSlice()[0..12]) {
+		.Ok(h) => h
+		.Err(e) => panic e.message
+	}
+
+	// Bad RTP version != 2
+	buf[0] = 0x40u8 // V=1
+	t.Assert(IsRtspErr(ParseRtpPacket(buf.AsSlice()[0..12]), .InvalidVersion))
+	buf[0] = 0xC0u8 // V=3
+	t.Assert(IsRtspErr(ParseRtpPacket(buf.AsSlice()[0..12]), .InvalidVersion))
+
+	// RTP padding out of bounds (padLen = 0 and padLen = 10 > remaining 4)
+	buf[0] = 0xA0u8 // V=2, P=1
+	buf[15] = 0u8
+	t.Assert(IsRtspErr(ParseRtpPacket(buf.AsSlice()[0..16]), .InvalidPadding))
+	buf[15] = 10u8
+	t.Assert(IsRtspErr(ParseRtpPacket(buf.AsSlice()[0..16]), .InvalidPadding))
+
+	// 2) > 4 MiB H.264 NALU bomb rejected with PayloadTooLarge
+	var dep = H264Depacketizer.New()
+	let chunk = MakeZeroBuf(65536 + 2)
+	chunk[0] = 0x7Cu8 // FU-A
+	chunk[1] = 0x85u8 // S=1, IDR
+	let outNalus = List[List[U8]].New()
+	_ = match dep.FeedInto(0u16, chunk.AsSlice(), outNalus) {
+		.Ok(_) => 0
+		.Err(e) => panic e.message
+	}
+	chunk[1] = 0x05u8 // middle fragment
+	var hitLimit = false
+	var s: U16 = 1u16
+	var step: I64 = 0
+	for step < 80 {
+		match dep.FeedInto(s, chunk.AsSlice(), outNalus) {
+			.Ok(_) => {}
+			.Err(e) => {
+				t.Assert(e.kind == .PayloadTooLarge)
+				hitLimit = true
+				break
+			}
+		}
+		s = s + 1u16
+		step += 1
+	}
+	t.Assert(hitLimit)
+
+	// 3) AMF0 nesting depth > 16 rejected with DepthExceeded
+	let deepAmf = List[U8].New()
+	var d: I64 = 0
+	for d < 20 {
+		deepAmf.Push(0x0Au8) // StrictArray
+		AppendU32Be(deepAmf, 1u32)
+		d += 1
+	}
+	deepAmf.Push(0x05u8) // Null
+	t.Assert(IsRtspErr(DecodeAmf0(deepAmf.AsSlice(), 0), .DepthExceeded))
+
+	// 4) RTSP & SIP CRLF header injection rejected
+	let badReq = RtspRequest.New(.Describe, "rtsp://cam/live\r\nAuthorization: hacked", 1u32)
+	t.Assert(IsRtspErr(FormatRtspRequest(badReq), .HeaderInjection))
+	t.Assert(IsRtspErr(ParseRtspRequest("OPTIONS rtsp://a RTSP/1.0\nCSeq: 1\r\n\r\n".Bytes()), .HeaderInjection))
+
+	let badSip = SipRequest.New(.Register, "sip:a@b\r\nEvil: 1", "v", "f", "t", "c", "1 REGISTER")
+	t.Assert(IsRtspErr(FormatSipRequest(badSip), .HeaderInjection))
+
+	// 5) Oversized RTMP message (> 4 MiB) & uninitialized fmt 3 rejected
+	var demux = RtmpChunkDemuxer.New()
+	let bigRtmp = List[U8].New()
+	bigRtmp.Push(0x06u8) // fmt=0, csid=6
+	AppendU24Be(bigRtmp, 0u32)
+	AppendU24Be(bigRtmp, 0x500000u32) // 5 MiB > 4 MiB
+	bigRtmp.Push(RTMP_MSG_VIDEO)
+	AppendU32Le(bigRtmp, 1u32)
+	let rtmpOut = List[RtmpMessage].New()
+	t.Assert(IsRtspErr(demux.FeedInto(bigRtmp.AsSlice(), rtmpOut), .PayloadTooLarge))
+
+	let badFmt3: Array[U8, 4] = [0xC6u8, 0u8, 0u8, 0u8]
+	t.Assert(IsRtspErr(demux.FeedInto(badFmt3.AsSlice(), rtmpOut), .InvalidRtmp))
+
+	// 6) Oversized RTSP header (> 16 KiB) rejected
+	let hugeHdr = MakeZeroBuf(MAX_RTSP_HEADER_BYTES + 64)
+	var hi: I64 = 0
+	for hi < hugeHdr.Len() {
+		hugeHdr[hi] = b'A'
+		hi += 1
+	}
+	t.Assert(IsRtspErr(ParseRtspRequest(hugeHdr.AsSlice()), .PayloadTooLarge))
+}

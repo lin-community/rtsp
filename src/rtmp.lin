@@ -1,0 +1,819 @@
+//! RTMP 1.0 handshake (C0/C1/C2/S0/S1/S2), Chunk Stream mux/demux (`fmt 0/1/2/3`),
+//! bounded AMF0 codec (`MAX_AMF_DEPTH = 16`), and HTTP-FLV header/tag muxer.
+
+/// RTMP protocol version byte (3).
+pub const RTMP_VERSION: U8 = 3u8
+
+/// Fixed size of C1/S1/C2/S2 handshake packets.
+pub const RTMP_HANDSHAKE_LEN: I64 = 1536
+
+/// Allowed RTMP SetChunkSize range `[128, 65536]`.
+pub const RTMP_MIN_CHUNK_SIZE: I64 = 128
+pub const RTMP_MAX_CHUNK_SIZE: I64 = 65536
+
+/// Hard maximum reassembled RTMP message size (4 MiB).
+pub const MAX_RTMP_MSG_BYTES: I64 = 4194304
+
+/// Hard maximum tracked concurrent RTMP Chunk Stream IDs.
+pub const MAX_RTMP_CSIDS: I64 = 64
+
+/// RTMP message type IDs.
+pub const RTMP_MSG_SET_CHUNK_SIZE: U8 = 1u8
+pub const RTMP_MSG_ABORT: U8 = 2u8
+pub const RTMP_MSG_ACK: U8 = 3u8
+pub const RTMP_MSG_WINDOW_ACK_SIZE: U8 = 5u8
+pub const RTMP_MSG_AUDIO: U8 = 8u8
+pub const RTMP_MSG_VIDEO: U8 = 9u8
+pub const RTMP_MSG_DATA_AMF0: U8 = 18u8
+pub const RTMP_MSG_CMD_AMF0: U8 = 20u8
+
+/// Hard maximum AMF0 nesting depth against deeply nested stack/DoS payloads.
+pub const MAX_AMF_DEPTH: I64 = 16
+
+/// Hard maximum AMF0 object/ECMA-array properties and strict-array elements.
+pub const MAX_AMF_ITEMS: I64 = 4096
+
+/// FLV container header length (`FLV\x01` + flags + dataOffset=9 + prevTagSize0=0).
+pub const FLV_HEADER_LEN: I64 = 13
+
+/// FLV tag types.
+pub const FLV_TAG_AUDIO: U8 = 8u8
+pub const FLV_TAG_VIDEO: U8 = 9u8
+pub const FLV_TAG_SCRIPT: U8 = 18u8
+
+// --- RTMP 1.0 Handshake ---
+
+/// RTMP 1.0 server handshake state machine (`WaitC0C1 -> WaitC2 -> Done`).
+pub enum RtmpHandshakeState {
+	WaitC0C1
+	WaitC2
+	Done
+}
+
+def RtmpHandshakeState: Eq {
+	pub fun Eq(self, other: RtmpHandshakeState) -> Bool {
+		match self {
+			.WaitC0C1 => match other {
+				.WaitC0C1 => true
+				_ => false
+			}
+			.WaitC2 => match other {
+				.WaitC2 => true
+				_ => false
+			}
+			.Done => match other {
+				.Done => true
+				_ => false
+			}
+		}
+	}
+}
+
+/// Sans-IO RTMP 1.0 server-side handshake processor.
+pub struct RtmpServerHandshake {
+	pub state: RtmpHandshakeState
+	s1: List[U8]
+}
+
+def RtmpServerHandshake {
+	pub fun New() -> RtmpServerHandshake {
+		RtmpServerHandshake{ state: .WaitC0C1; s1: List[U8].New() }
+	}
+
+	/// Processes C0+C1 (1537 bytes) and produces S0+S1+S2 (3073 bytes).
+	pub fun ProcessC0C1(var self, c0c1: Slice[U8], serverTime: U32, seed: U32) -> List[U8] ! RtspError {
+		if self.state != .WaitC0C1 {
+			return .Err(NewRtspError(.InvalidState, "rtsp: RTMP handshake not in WaitC0C1"))
+		}
+		if !HasBytes(c0c1.Len(), 0, 1 + RTMP_HANDSHAKE_LEN) {
+			return .Err(NewRtspError(.TruncatedPacket, "rtsp: truncated RTMP C0+C1 (< 1537 bytes)"))
+		}
+		if c0c1[0] != RTMP_VERSION {
+			return .Err(NewRtspError(.InvalidVersion, "rtsp: RTMP C0 version != 3"))
+		}
+		let c1 = c0c1[1..1 + RTMP_HANDSHAKE_LEN]
+
+		// Build deterministic S1 (4B time + 4B zero + 1528B pseudo-random)
+		self.s1.Clear()
+		AppendU32Be(self.s1, serverTime)
+		AppendU32Be(self.s1, 0u32)
+		var st = seed * 1664525u32 + 1013904223u32
+		var i: I64 = 8
+		for i < RTMP_HANDSHAKE_LEN {
+			st = st * 1664525u32 + 1013904223u32
+			self.s1.Push(((st >> 16u32) & 0xFFu32) as U8)
+			i += 1
+		}
+
+		// S0 (1B) + S1 (1536B) + S2 (1536B echo of C1)
+		let out = List[U8].WithCapacity(1 + RTMP_HANDSHAKE_LEN * 2)
+		out.Push(RTMP_VERSION)
+		AppendSlice(out, self.s1.AsSlice())
+		AppendSlice(out, c1)
+		self.state = .WaitC2
+		.Ok(out)
+	}
+
+	/// Validates client C2 (1536 bytes) against server S1 random payload bytes `[8..1536)`.
+	pub fun ProcessC2(var self, c2: Slice[U8]) -> Unit ! RtspError {
+		if self.state != .WaitC2 {
+			return .Err(NewRtspError(.InvalidState, "rtsp: RTMP handshake not in WaitC2"))
+		}
+		if !HasBytes(c2.Len(), 0, RTMP_HANDSHAKE_LEN) {
+			return .Err(NewRtspError(.TruncatedPacket, "rtsp: truncated RTMP C2 (< 1536 bytes)"))
+		}
+		let s1Slice = self.s1.AsSlice()
+		var i: I64 = 8
+		for i < RTMP_HANDSHAKE_LEN {
+			if c2[i] != s1Slice[i] {
+				return .Err(NewRtspError(.InvalidRtmp, "rtsp: RTMP C2 echo mismatch"))
+			}
+			i += 1
+		}
+		self.state = .Done
+		.Ok(.())
+	}
+}
+
+/// Builds a client C0+C1 handshake packet (1537 bytes).
+pub fun BuildRtmpC0C1(clientTime: U32, seed: U32) -> List[U8] {
+	let out = List[U8].WithCapacity(1 + RTMP_HANDSHAKE_LEN)
+	out.Push(RTMP_VERSION)
+	AppendU32Be(out, clientTime)
+	AppendU32Be(out, 0u32)
+	var st = seed * 1664525u32 + 1013904223u32
+	var i: I64 = 8
+	for i < RTMP_HANDSHAKE_LEN {
+		st = st * 1664525u32 + 1013904223u32
+		out.Push(((st >> 16u32) & 0xFFu32) as U8)
+		i += 1
+	}
+	out
+}
+
+/// Extracts C2 (1536B echo of S1) from server S0+S1+S2 (3073 bytes).
+pub fun BuildRtmpC2FromS0S1S2(s0s1s2: Slice[U8]) -> List[U8] ! RtspError {
+	if !HasBytes(s0s1s2.Len(), 0, 1 + RTMP_HANDSHAKE_LEN * 2) {
+		return .Err(NewRtspError(.TruncatedPacket, "rtsp: truncated RTMP S0+S1+S2 (< 3073 bytes)"))
+	}
+	if s0s1s2[0] != RTMP_VERSION {
+		return .Err(NewRtspError(.InvalidVersion, "rtsp: RTMP S0 version != 3"))
+	}
+	let c2 = List[U8].WithCapacity(RTMP_HANDSHAKE_LEN)
+	AppendSlice(c2, s0s1s2[1..1 + RTMP_HANDSHAKE_LEN])
+	.Ok(c2)
+}
+
+// --- RTMP Chunk Stream Mux / Demux ---
+
+/// Complete reassembled RTMP message.
+pub struct RtmpMessage {
+	pub csid: U32
+	pub timestamp: U32
+	pub msgType: U8
+	pub msgStreamId: U32
+	pub payload: List[U8]
+}
+
+struct RtmpChunkState {
+	csid: U32
+	initialized: Bool
+	timestamp: U32
+	timestampDelta: U32
+	msgLen: I64
+	msgType: U8
+	msgStreamId: U32
+	hasExtTs: Bool
+	buf: List[U8]
+}
+
+/// Stateful RTMP Chunk Stream demuxer supporting `fmt 0/1/2/3`, `SetChunkSize` clamped to
+/// `[128, 65536]`, `WindowAckSize`, and hard `MAX_RTMP_MSG_BYTES = 4 MiB` cap.
+pub struct RtmpChunkDemuxer {
+	pub chunkSize: I64
+	pub windowAckSize: U32
+	streams: List[RtmpChunkState]
+}
+
+def RtmpChunkDemuxer {
+	pub fun New() -> RtmpChunkDemuxer {
+		RtmpChunkDemuxer{
+			chunkSize: RTMP_MIN_CHUNK_SIZE
+			windowAckSize: 2500000u32
+			streams: List[RtmpChunkState].New()
+		}
+	}
+
+	pub fun SetChunkSize(var self, size: I64) {
+		if size < RTMP_MIN_CHUNK_SIZE {
+			self.chunkSize = RTMP_MIN_CHUNK_SIZE
+		} else if size > RTMP_MAX_CHUNK_SIZE {
+			self.chunkSize = RTMP_MAX_CHUNK_SIZE
+		} else {
+			self.chunkSize = size
+		}
+	}
+
+	fun FindOrCreateStream(var self, csid: U32) -> I64 ! RtspError {
+		var i: I64 = 0
+		for i < self.streams.Len() {
+			if self.streams[i].csid == csid {
+				return .Ok(i)
+			}
+			i += 1
+		}
+		if self.streams.Len() >= MAX_RTMP_CSIDS {
+			return .Err(NewRtspError(.PayloadTooLarge, "rtsp: too many concurrent RTMP chunk streams"))
+		}
+		self.streams.Push(RtmpChunkState{
+			csid: csid
+			initialized: false
+			timestamp: 0u32
+			timestampDelta: 0u32
+			msgLen: 0
+			msgType: 0u8
+			msgStreamId: 0u32
+			hasExtTs: false
+			buf: List[U8].New()
+		})
+		.Ok(self.streams.Len() - 1)
+	}
+
+	/// Feeds RTMP chunk bytes from `buf` and appends any completed messages to `out`.
+	/// Returns the number of bytes consumed from `buf`. Partial trailing chunks are left unconsumed atomically.
+	pub fun FeedInto(var self, buf: Slice[U8], out: List[RtmpMessage]) -> I64 ! RtspError {
+		let n = buf.Len()
+		var off: I64 = 0
+		for off < n {
+			let startOff = off
+			let basic = buf[off]
+			let fmt = (basic >> 6u8) & 0x03u8
+			var csid = (basic & 0x3Fu8) as U32
+			off += 1
+			if csid == 0u32 {
+				if !HasBytes(n, off, 1) {
+					return .Ok(startOff)
+				}
+				csid = buf[off] as U32 + 64u32
+				off += 1
+			} else if csid == 1u32 {
+				if !HasBytes(n, off, 2) {
+					return .Ok(startOff)
+				}
+				csid = buf[off] as U32 + buf[off + 1] as U32 * 256u32 + 64u32
+				off += 2
+			}
+
+			let sIdx = try self.FindOrCreateStream(csid)
+			var st = self.streams[sIdx]
+			if fmt != 0u8 && !st.initialized {
+				return .Err(NewRtspError(.InvalidRtmp, "rtsp: RTMP chunk fmt != 0 on uninitialized stream"))
+			}
+
+			var nextTs = st.timestamp
+			var nextDelta = st.timestampDelta
+			var nextLen = st.msgLen
+			var nextType = st.msgType
+			var nextSid = st.msgStreamId
+			var nextExt = st.hasExtTs
+			var resetBuf = false
+
+			if fmt == 0u8 {
+				if !HasBytes(n, off, 11) {
+					return .Ok(startOff)
+				}
+				let ts24 = GetU24Be(buf, off)
+				let mLen = GetU24Be(buf, off + 3) as I64
+				let mType = buf[off + 6]
+				let mSid = GetU32Le(buf, off + 7)
+				off += 11
+				if mLen > MAX_RTMP_MSG_BYTES {
+					return .Err(NewRtspError(.PayloadTooLarge, "rtsp: RTMP message exceeds 4 MiB limit"))
+				}
+				var ts = ts24
+				var extTs = false
+				if ts24 == 0x00FFFFFFu32 {
+					if !HasBytes(n, off, 4) {
+						return .Ok(startOff)
+					}
+					ts = GetU32Be(buf, off)
+					off += 4
+					extTs = true
+				}
+				nextTs = ts
+				nextDelta = 0u32
+				nextLen = mLen
+				nextType = mType
+				nextSid = mSid
+				nextExt = extTs
+				resetBuf = true
+			} else if fmt == 1u8 {
+				if !HasBytes(n, off, 7) {
+					return .Ok(startOff)
+				}
+				let tsDelta24 = GetU24Be(buf, off)
+				let mLen = GetU24Be(buf, off + 3) as I64
+				let mType = buf[off + 6]
+				off += 7
+				if mLen > MAX_RTMP_MSG_BYTES {
+					return .Err(NewRtspError(.PayloadTooLarge, "rtsp: RTMP message exceeds 4 MiB limit"))
+				}
+				var delta = tsDelta24
+				var extTs = false
+				if tsDelta24 == 0x00FFFFFFu32 {
+					if !HasBytes(n, off, 4) {
+						return .Ok(startOff)
+					}
+					delta = GetU32Be(buf, off)
+					off += 4
+					extTs = true
+				}
+				nextDelta = delta
+				nextTs = st.timestamp + delta
+				nextLen = mLen
+				nextType = mType
+				nextExt = extTs
+				resetBuf = true
+			} else if fmt == 2u8 {
+				if !HasBytes(n, off, 3) {
+					return .Ok(startOff)
+				}
+				let tsDelta24 = GetU24Be(buf, off)
+				off += 3
+				var delta = tsDelta24
+				var extTs = false
+				if tsDelta24 == 0x00FFFFFFu32 {
+					if !HasBytes(n, off, 4) {
+						return .Ok(startOff)
+					}
+					delta = GetU32Be(buf, off)
+					off += 4
+					extTs = true
+				}
+				nextDelta = delta
+				nextTs = st.timestamp + delta
+				nextExt = extTs
+				resetBuf = true
+			} else {
+				// fmt == 3: continuation chunk (or new message reusing prior header)
+				if st.hasExtTs {
+					if !HasBytes(n, off, 4) {
+						return .Ok(startOff)
+					}
+					let ext = GetU32Be(buf, off)
+					off += 4
+					if st.buf.Len() == 0 {
+						nextTs = ext
+					}
+				} else if st.buf.Len() == 0 {
+					nextTs = st.timestamp + st.timestampDelta
+				}
+			}
+
+			let curHave = if resetBuf { 0 } else { st.buf.Len() }
+			let remMsg = nextLen - curHave
+			if remMsg < 0 {
+				return .Err(NewRtspError(.InvalidRtmp, "rtsp: invalid RTMP chunk stream state"))
+			}
+			let take = if remMsg > self.chunkSize {
+				self.chunkSize
+			} else {
+				remMsg
+			}
+			if !HasBytes(n, off, take) {
+				return .Ok(startOff)
+			}
+
+			st.initialized = true
+			st.timestamp = nextTs
+			st.timestampDelta = nextDelta
+			st.msgLen = nextLen
+			st.msgType = nextType
+			st.msgStreamId = nextSid
+			st.hasExtTs = nextExt
+			if resetBuf {
+				if st.buf.Cap() < nextLen {
+					st.buf = List[U8].WithCapacity(nextLen)
+				} else {
+					st.buf.Clear()
+				}
+			}
+			if take > 0 {
+				AppendSlice(st.buf, buf[off..off + take])
+				off += take
+			}
+
+			if st.buf.Len() == st.msgLen {
+				if st.msgType == RTMP_MSG_SET_CHUNK_SIZE && st.msgLen >= 4 {
+					let newSz = (GetU32Be(st.buf.AsSlice(), 0) & 0x7FFFFFFFu32) as I64
+					self.SetChunkSize(newSz)
+				} else if st.msgType == RTMP_MSG_WINDOW_ACK_SIZE && st.msgLen >= 4 {
+					self.windowAckSize = GetU32Be(st.buf.AsSlice(), 0)
+				}
+				// Move exact-capacity buffer directly into RtmpMessage without extra copy.
+				let msgPayload = st.buf
+				st.buf = List[U8].New()
+				out.Push(RtmpMessage{
+					csid: st.csid
+					timestamp: st.timestamp
+					msgType: st.msgType
+					msgStreamId: st.msgStreamId
+					payload: msgPayload
+				})
+			}
+			self.streams[sIdx] = st
+		}
+		.Ok(off)
+	}
+}
+
+/// Encodes an RTMP message into chunks (`fmt 0` followed by `fmt 3` continuations).
+pub fun MuxRtmpMessage(
+	csid: U32,
+	timestamp: U32,
+	msgType: U8,
+	msgStreamId: U32,
+	payload: Slice[U8],
+	chunkSize: I64,
+) -> List[U8] ! RtspError {
+	let pLen = payload.Len()
+	if pLen > MAX_RTMP_MSG_BYTES {
+		return .Err(NewRtspError(.PayloadTooLarge, "rtsp: RTMP message exceeds 4 MiB"))
+	}
+	if csid < 2u32 || csid > 65599u32 {
+		return .Err(NewRtspError(.InvalidRtmp, "rtsp: RTMP csid out of range"))
+	}
+	let effChunk = if chunkSize < RTMP_MIN_CHUNK_SIZE {
+		RTMP_MIN_CHUNK_SIZE
+	} else if chunkSize > RTMP_MAX_CHUNK_SIZE {
+		RTMP_MAX_CHUNK_SIZE
+	} else {
+		chunkSize
+	}
+	let out = List[U8].WithCapacity(pLen + 32)
+	let extTs = timestamp >= 0x00FFFFFFu32
+	let ts24 = if extTs { 0x00FFFFFFu32 } else { timestamp }
+
+	// fmt 0 basic header
+	AppendRtmpBasicHeader(out, 0u8, csid)
+	AppendU24Be(out, ts24)
+	AppendU24Be(out, pLen as U32)
+	out.Push(msgType)
+	AppendU32Le(out, msgStreamId)
+	if extTs {
+		AppendU32Be(out, timestamp)
+	}
+
+	var off: I64 = 0
+	var first = true
+	for off < pLen || first {
+		if !first {
+			AppendRtmpBasicHeader(out, 3u8, csid)
+			if extTs {
+				AppendU32Be(out, timestamp)
+			}
+		}
+		let rem = pLen - off
+		let take = if rem > effChunk { effChunk } else { rem }
+		if take > 0 {
+			AppendSlice(out, payload[off..off + take])
+			off += take
+		}
+		first = false
+	}
+	.Ok(out)
+}
+
+fun AppendRtmpBasicHeader(out: List[U8], fmt: U8, csid: U32) {
+	let fmtBits = (fmt & 0x03u8) << 6u8
+	if csid < 64u32 {
+		out.Push(fmtBits | (csid as U8))
+	} else if csid < 320u32 {
+		out.Push(fmtBits)
+		out.Push((csid - 64u32) as U8)
+	} else {
+		let v = csid - 64u32
+		out.Push(fmtBits | 1u8)
+		out.Push((v & 0xFFu32) as U8)
+		out.Push(((v >> 8u32) & 0xFFu32) as U8)
+	}
+}
+
+// --- Bounded AMF0 Codec (`MAX_AMF_DEPTH = 16`) ---
+
+/// Key/value property in an AMF0 Object or ECMA Array.
+pub struct Amf0Prop {
+	pub key: String
+	pub value: Amf0Value
+}
+
+/// AMF0 value representation (Number, Boolean, String, Object, Null, ECMAArray, StrictArray).
+pub enum Amf0Value {
+	Number(F64)
+	Boolean(Bool)
+	StringVal(String)
+	Object(List[Amf0Prop])
+	Null
+	EcmaArray(List[Amf0Prop])
+	StrictArray(List[Amf0Value])
+}
+
+/// Result of decoding one AMF0 value, returning the value and next byte offset.
+pub struct Amf0DecodeResult {
+	pub value: Amf0Value
+	pub nextOffset: I64
+}
+
+pub fun EncodeAmf0(val: Amf0Value, out: List[U8]) -> Unit ! RtspError {
+	EncodeAmf0Depth(val, out, 0)
+}
+
+fun EncodeAmf0Depth(val: Amf0Value, out: List[U8], depth: I64) -> Unit ! RtspError {
+	if depth > MAX_AMF_DEPTH {
+		return .Err(NewRtspError(.DepthExceeded, "rtsp: AMF0 encode nesting depth exceeds 16"))
+	}
+	match val {
+		.Number(f) => {
+			out.Push(0x00u8)
+			AppendU64Be(out, f.ToBits())
+		}
+		.Boolean(b) => {
+			out.Push(0x01u8)
+			out.Push(if b { 1u8 } else { 0u8 })
+		}
+		.StringVal(s) => {
+			let sb = s.Bytes()
+			if sb.Len() > 65535 {
+				return .Err(NewRtspError(.PayloadTooLarge, "rtsp: AMF0 string exceeds 65535 bytes"))
+			}
+			out.Push(0x02u8)
+			AppendU16Be(out, sb.Len() as U16)
+			AppendSlice(out, sb)
+		}
+		.Object(props) => {
+			if props.Len() > MAX_AMF_ITEMS {
+				return .Err(NewRtspError(.PayloadTooLarge, "rtsp: AMF0 object exceeds max property count"))
+			}
+			out.Push(0x03u8)
+			var i: I64 = 0
+			for i < props.Len() {
+				let kb = props[i].key.Bytes()
+				if kb.Len() > 65535 {
+					return .Err(NewRtspError(.PayloadTooLarge, "rtsp: AMF0 property key exceeds 65535 bytes"))
+				}
+				AppendU16Be(out, kb.Len() as U16)
+				AppendSlice(out, kb)
+				try EncodeAmf0Depth(props[i].value, out, depth + 1)
+				i += 1
+			}
+			out.Push(0x00u8)
+			out.Push(0x00u8)
+			out.Push(0x09u8)
+		}
+		.Null => {
+			out.Push(0x05u8)
+		}
+		.EcmaArray(props) => {
+			if props.Len() > MAX_AMF_ITEMS {
+				return .Err(NewRtspError(.PayloadTooLarge, "rtsp: AMF0 ECMA array exceeds max item count"))
+			}
+			out.Push(0x08u8)
+			AppendU32Be(out, props.Len() as U32)
+			var i: I64 = 0
+			for i < props.Len() {
+				let kb = props[i].key.Bytes()
+				if kb.Len() > 65535 {
+					return .Err(NewRtspError(.PayloadTooLarge, "rtsp: AMF0 ECMA key exceeds 65535 bytes"))
+				}
+				AppendU16Be(out, kb.Len() as U16)
+				AppendSlice(out, kb)
+				try EncodeAmf0Depth(props[i].value, out, depth + 1)
+				i += 1
+			}
+			out.Push(0x00u8)
+			out.Push(0x00u8)
+			out.Push(0x09u8)
+		}
+		.StrictArray(items) => {
+			if items.Len() > MAX_AMF_ITEMS {
+				return .Err(NewRtspError(.PayloadTooLarge, "rtsp: AMF0 strict array exceeds max item count"))
+			}
+			out.Push(0x0Au8)
+			AppendU32Be(out, items.Len() as U32)
+			var i: I64 = 0
+			for i < items.Len() {
+				try EncodeAmf0Depth(items[i], out, depth + 1)
+				i += 1
+			}
+		}
+	}
+	.Ok(.())
+}
+
+/// Decodes one AMF0 value starting at `off`, enforcing `MAX_AMF_DEPTH = 16`.
+pub fun DecodeAmf0(buf: Slice[U8], off: I64) -> Amf0DecodeResult ! RtspError {
+	DecodeAmf0Depth(buf, off, 0)
+}
+
+fun DecodeAmf0Depth(buf: Slice[U8], off: I64, depth: I64) -> Amf0DecodeResult ! RtspError {
+	if depth > MAX_AMF_DEPTH {
+		return .Err(NewRtspError(.DepthExceeded, "rtsp: AMF0 nesting depth exceeds MAX_AMF_DEPTH (16)"))
+	}
+	let n = buf.Len()
+	if !HasBytes(n, off, 1) {
+		return .Err(NewRtspError(.TruncatedPacket, "rtsp: truncated AMF0 marker"))
+	}
+	let marker = buf[off]
+	var cur = off + 1
+
+	if marker == 0x00u8 {
+		// Number (IEEE 754 BE f64)
+		if !HasBytes(n, cur, 8) {
+			return .Err(NewRtspError(.TruncatedPacket, "rtsp: truncated AMF0 Number"))
+		}
+		let bits = GetU64Be(buf, cur)
+		return .Ok(Amf0DecodeResult{ value: .Number(F64.FromBits(bits)); nextOffset: cur + 8 })
+	}
+	if marker == 0x01u8 {
+		// Boolean
+		if !HasBytes(n, cur, 1) {
+			return .Err(NewRtspError(.TruncatedPacket, "rtsp: truncated AMF0 Boolean"))
+		}
+		return .Ok(Amf0DecodeResult{ value: .Boolean(buf[cur] != 0u8); nextOffset: cur + 1 })
+	}
+	if marker == 0x02u8 {
+		// String
+		if !HasBytes(n, cur, 2) {
+			return .Err(NewRtspError(.TruncatedPacket, "rtsp: truncated AMF0 String length"))
+		}
+		let sLen = GetU16Be(buf, cur) as I64
+		cur += 2
+		if !HasBytes(n, cur, sLen) {
+			return .Err(NewRtspError(.TruncatedPacket, "rtsp: truncated AMF0 String data"))
+		}
+		return .Ok(Amf0DecodeResult{
+			value: .StringVal(String.FromBytes(buf[cur..cur + sLen]))
+			nextOffset: cur + sLen
+		})
+	}
+	if marker == 0x05u8 || marker == 0x06u8 {
+		// Null / Undefined
+		return .Ok(Amf0DecodeResult{ value: .Null; nextOffset: cur })
+	}
+	if marker == 0x03u8 || marker == 0x08u8 {
+		// Object (0x03) or ECMA Array (0x08)
+		let isEcma = marker == 0x08u8
+		if isEcma {
+			if !HasBytes(n, cur, 4) {
+				return .Err(NewRtspError(.TruncatedPacket, "rtsp: truncated AMF0 ECMA array count"))
+			}
+			cur += 4
+		}
+		let props = List[Amf0Prop].New()
+		var count: I64 = 0
+		for true {
+			if !HasBytes(n, cur, 3) {
+				return .Err(NewRtspError(.TruncatedPacket, "rtsp: unterminated AMF0 object"))
+			}
+			let kLen = GetU16Be(buf, cur) as I64
+			if kLen == 0 && buf[cur + 2] == 0x09u8 {
+				cur += 3
+				break
+			}
+			if count >= MAX_AMF_ITEMS {
+				return .Err(NewRtspError(.PayloadTooLarge, "rtsp: AMF0 object property count exceeds limit"))
+			}
+			cur += 2
+			if !HasBytes(n, cur, kLen) {
+				return .Err(NewRtspError(.TruncatedPacket, "rtsp: truncated AMF0 object key"))
+			}
+			let key = String.FromBytes(buf[cur..cur + kLen])
+			cur += kLen
+			let valRes = try DecodeAmf0Depth(buf, cur, depth + 1)
+			props.Push(Amf0Prop{ key: key; value: valRes.value })
+			cur = valRes.nextOffset
+			count += 1
+		}
+		let outVal: Amf0Value = if isEcma {
+			.EcmaArray(props)
+		} else {
+			.Object(props)
+		}
+		return .Ok(Amf0DecodeResult{ value: outVal; nextOffset: cur })
+	}
+	if marker == 0x0Au8 {
+		// Strict Array
+		if !HasBytes(n, cur, 4) {
+			return .Err(NewRtspError(.TruncatedPacket, "rtsp: truncated AMF0 strict array length"))
+		}
+		let arrLen = GetU32Be(buf, cur) as I64
+		cur += 4
+		if arrLen > MAX_AMF_ITEMS {
+			return .Err(NewRtspError(.PayloadTooLarge, "rtsp: AMF0 strict array exceeds max item count"))
+		}
+		let items = List[Amf0Value].WithCapacity(arrLen)
+		var i: I64 = 0
+		for i < arrLen {
+			let elem = try DecodeAmf0Depth(buf, cur, depth + 1)
+			items.Push(elem.value)
+			cur = elem.nextOffset
+			i += 1
+		}
+		return .Ok(Amf0DecodeResult{ value: .StrictArray(items); nextOffset: cur })
+	}
+	.Err(NewRtspError(.InvalidAmf, "rtsp: unsupported AMF0 type marker"))
+}
+
+// --- HTTP-FLV Muxer & Parser ---
+
+/// Writes a standard 13-byte FLV file header (`FLV\x01`, flags, offset=9, PreviousTagSize0=0) into `dst`.
+pub fun WriteFlvHeaderInto(hasVideo: Bool, hasAudio: Bool, dst: Slice[U8]) -> I64 ! RtspError {
+	if !HasBytes(dst.Len(), 0, FLV_HEADER_LEN) {
+		return .Err(NewRtspError(.BufferTooSmall, "rtsp: destination buffer too small for FLV header"))
+	}
+	var flags: U8 = 0u8
+	if hasVideo {
+		flags = flags | 0x01u8
+	}
+	if hasAudio {
+		flags = flags | 0x04u8
+	}
+	dst[0] = b'F'
+	dst[1] = b'L'
+	dst[2] = b'V'
+	dst[3] = 0x01u8
+	dst[4] = flags
+	PutU32Be(dst, 5, 9u32)
+	PutU32Be(dst, 9, 0u32)
+	.Ok(FLV_HEADER_LEN)
+}
+
+/// Writes one FLV tag (`11B tag header + payload + 4B PreviousTagSize`) into `dst` with zero allocations.
+pub fun WriteFlvTagInto(tagType: U8, timestampMs: U32, payload: Slice[U8], dst: Slice[U8]) -> I64 ! RtspError {
+	if tagType != FLV_TAG_AUDIO && tagType != FLV_TAG_VIDEO && tagType != FLV_TAG_SCRIPT {
+		return .Err(NewRtspError(.InvalidFlv, "rtsp: invalid FLV tag type"))
+	}
+	let pLen = payload.Len()
+	if pLen > 0x00FFFFFF {
+		return .Err(NewRtspError(.PayloadTooLarge, "rtsp: FLV tag payload exceeds 24-bit size limit"))
+	}
+	let tagSize = 11 + pLen
+	let totalLen = tagSize + 4
+	if !HasBytes(dst.Len(), 0, totalLen) {
+		return .Err(NewRtspError(.BufferTooSmall, "rtsp: destination buffer too small for FLV tag"))
+	}
+	dst[0] = tagType
+	PutU24Be(dst, 1, pLen as U32)
+	PutU24Be(dst, 4, timestampMs & 0x00FFFFFFu32)
+	dst[7] = ((timestampMs >> 24u32) & 0xFFu32) as U8
+	dst[8] = 0u8
+	dst[9] = 0u8
+	dst[10] = 0u8
+	if pLen > 0 {
+		try CopySliceInto(dst, 11, payload)
+	}
+	PutU32Be(dst, tagSize, tagSize as U32)
+	.Ok(totalLen)
+}
+
+/// Parsed FLV tag view with bounded payload offsets.
+pub struct FlvTag {
+	pub tagType: U8
+	pub timestampMs: U32
+	pub payloadOffset: I64
+	pub payloadLen: I64
+	pub previousTagSize: U32
+	pub totalLen: I64
+}
+
+/// Parses and validates an FLV tag (including matching trailing 4-byte `PreviousTagSize`).
+pub fun ParseFlvTag(buf: Slice[U8]) -> FlvTag ! RtspError {
+	let n = buf.Len()
+	if !HasBytes(n, 0, 15) {
+		return .Err(NewRtspError(.TruncatedPacket, "rtsp: truncated FLV tag (< 15 bytes)"))
+	}
+	let tagType = buf[0] & 0x1Fu8
+	if tagType != FLV_TAG_AUDIO && tagType != FLV_TAG_VIDEO && tagType != FLV_TAG_SCRIPT {
+		return .Err(NewRtspError(.InvalidFlv, "rtsp: unsupported FLV tag type"))
+	}
+	let dataSize = GetU24Be(buf, 1) as I64
+	let tsLow = GetU24Be(buf, 4)
+	let tsExt = (buf[7] as U32) << 24u32
+	let ts = tsLow | tsExt
+	let tagSize = 11 + dataSize
+	if !HasBytes(n, 0, tagSize) || !HasBytes(n, tagSize, 4) {
+		return .Err(NewRtspError(.TruncatedPacket, "rtsp: FLV tag truncated before PreviousTagSize"))
+	}
+	let prevSize = GetU32Be(buf, tagSize)
+	if prevSize as I64 != tagSize {
+		return .Err(NewRtspError(.InvalidFlv, "rtsp: FLV PreviousTagSize mismatch"))
+	}
+	.Ok(FlvTag{
+		tagType: tagType
+		timestampMs: ts
+		payloadOffset: 11
+		payloadLen: dataSize
+		previousTagSize: prevSize
+		totalLen: tagSize + 4
+	})
+}

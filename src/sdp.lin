@@ -1,0 +1,448 @@
+//! RFC 4566 Session Description Protocol (SDP) parser and generator.
+//! Enforces `MAX_SDP_BYTES = 64 KiB`, `MAX_SDP_TRACKS = 16`, `MAX_SDP_ATTRS = 128`,
+//! and CRLF injection checks on generated fields.
+
+import std.strings
+
+/// Hard maximum SDP document size (64 KiB).
+pub const MAX_SDP_BYTES: I64 = 65536
+
+/// Hard maximum media (`m=`) tracks per SDP document.
+pub const MAX_SDP_TRACKS: I64 = 16
+
+/// Hard maximum attributes (`a=`) per session or media track.
+pub const MAX_SDP_ATTRS: I64 = 128
+
+/// Parsed `a=rtpmap:<payload> <encoding>/<clock>[/<params>]` entry.
+pub struct SdpRtpMap {
+	pub payloadType: U8
+	pub encoding: String
+	pub clockRate: U32
+	pub params: String
+}
+
+/// Generic `a=<name>:<value>` or flag `a=<name>` attribute.
+pub struct SdpAttribute {
+	pub name: String
+	pub value: String
+}
+
+/// Media description block (`m=...`) within an SDP session.
+pub struct SdpMedia {
+	pub mediaType: String
+	pub port: U16
+	pub proto: String
+	pub formats: List[String]
+	pub control: String
+	pub direction: String
+	pub rtpMaps: List[SdpRtpMap]
+	pub fmtp: List[SdpAttribute]
+	pub spropParameterSets: String
+	pub attrs: List[SdpAttribute]
+}
+
+def SdpMedia {
+	pub fun New(mediaType: String, port: U16, proto: String) -> SdpMedia {
+		SdpMedia{
+			mediaType: mediaType
+			port: port
+			proto: proto
+			formats: List[String].New()
+			control: ""
+			direction: ""
+			rtpMaps: List[SdpRtpMap].New()
+			fmtp: List[SdpAttribute].New()
+			spropParameterSets: ""
+			attrs: List[SdpAttribute].New()
+		}
+	}
+}
+
+/// Parsed RFC 4566 SDP session description.
+pub struct SdpSession {
+	pub version: I64
+	pub origin: String
+	pub sessionName: String
+	pub connection: String
+	pub timing: String
+	pub ssrcTag: String
+	pub attrs: List[SdpAttribute]
+	pub media: List[SdpMedia]
+}
+
+def SdpSession {
+	pub fun New(origin: String, sessionName: String) -> SdpSession {
+		SdpSession{
+			version: 0
+			origin: origin
+			sessionName: sessionName
+			connection: "IN IP4 0.0.0.0"
+			timing: "0 0"
+			ssrcTag: ""
+			attrs: List[SdpAttribute].New()
+			media: List[SdpMedia].New()
+		}
+	}
+}
+
+fun SplitSpaceTokens(s: String) -> List[String] {
+	let b = s.Bytes()
+	let out = List[String].New()
+	var i: I64 = 0
+	for i < b.Len() {
+		for i < b.Len() && (b[i] == b' ' || b[i] == b'\t') {
+			i += 1
+		}
+		let start = i
+		for i < b.Len() && b[i] != b' ' && b[i] != b'\t' {
+			i += 1
+		}
+		if i > start {
+			out.Push(String.FromBytes(b[start..i]))
+		}
+	}
+	out
+}
+
+fun ParseRtpMapValue(val: String) -> ?SdpRtpMap {
+	let toks = SplitSpaceTokens(val)
+	if toks.Len() < 2 {
+		return .None
+	}
+	let ptOpt = ParseU64Decimal(toks[0])
+	let pt = match ptOpt {
+		.Some(v) => if v <= 127u64 {
+			v as U8
+		} else {
+			return .None
+		}
+		.None => return .None
+	}
+	let parts = toks[1].Split("/")
+	if parts.Len() < 2 {
+		return .None
+	}
+	let clockOpt = ParseU64Decimal(parts[1])
+	let clock = match clockOpt {
+		.Some(v) => if v <= 4294967295u64 {
+			v as U32
+		} else {
+			return .None
+		}
+		.None => return .None
+	}
+	let params = if parts.Len() >= 3 { parts[2] } else { "" }
+	.Some(SdpRtpMap{
+		payloadType: pt
+		encoding: parts[0]
+		clockRate: clock
+		params: params
+	})
+}
+
+fun ExtractSpropParameterSets(fmtpVal: String) -> String {
+	let parts = fmtpVal.Split(";")
+	var i: I64 = 0
+	for i < parts.Len() {
+		let item = TrimAsciiSpace(parts[i])
+		// First token may be "<pt> profile-level-id=..." so check after space too
+		let toks = SplitSpaceTokens(item)
+		var j: I64 = 0
+		for j < toks.Len() {
+			let tok = toks[j]
+			let prefix = "sprop-parameter-sets="
+			let tb = tok.Bytes()
+			let pb = prefix.Bytes()
+			if tb.Len() >= pb.Len() && String.FromBytes(tb[0..pb.Len()]) == prefix {
+				return String.FromBytes(tb[pb.Len()..tb.Len()])
+			}
+			j += 1
+		}
+		i += 1
+	}
+	""
+}
+
+/// Parses an RFC 4566 SDP payload (`v=`, `o=`, `s=`, `c=`, `t=`, `y=`, `m=`, `a=`).
+pub fun ParseSdp(text: String) -> SdpSession ! RtspError {
+	let raw = text.Bytes()
+	if raw.Len() == 0 {
+		return .Err(NewRtspError(.InvalidSdp, "rtsp: empty SDP payload"))
+	}
+	if raw.Len() > MAX_SDP_BYTES {
+		return .Err(NewRtspError(.PayloadTooLarge, "rtsp: SDP exceeds MAX_SDP_BYTES (64 KiB)"))
+	}
+
+	var sess = SdpSession.New("", "")
+	var hasVersion = false
+	var curMediaIdx: I64 = -1
+
+	var off: I64 = 0
+	let n = raw.Len()
+	for off < n {
+		var end = off
+		for end < n && raw[end] != b'\n' {
+			end += 1
+		}
+		var lineEnd = end
+		if lineEnd > off && raw[lineEnd - 1] == b'\r' {
+			lineEnd -= 1
+		}
+		let lineLen = lineEnd - off
+		let nextOff = if end < n { end + 1 } else { n }
+		if lineLen == 0 {
+			off = nextOff
+			continue
+		}
+		if lineLen < 2 || raw[off + 1] != b'=' {
+			return .Err(NewRtspError(.InvalidSdp, "rtsp: malformed SDP line (missing '<type>=')"))
+		}
+		let key = raw[off]
+		let val = String.FromBytes(raw[off + 2..lineEnd])
+
+		if key == b'v' {
+			let vOpt = ParseU64Decimal(val)
+			match vOpt {
+				.Some(v) => {
+					if v != 0u64 {
+						return .Err(NewRtspError(.InvalidVersion, "rtsp: SDP version != 0"))
+					}
+					sess.version = 0
+					hasVersion = true
+				}
+				.None => return .Err(NewRtspError(.InvalidSdp, "rtsp: invalid SDP v= value"))
+			}
+		} else if key == b'o' {
+			sess.origin = val
+		} else if key == b's' {
+			sess.sessionName = val
+		} else if key == b'c' {
+			sess.connection = val
+		} else if key == b't' {
+			sess.timing = val
+		} else if key == b'y' {
+			// GB/T 28181 SSRC line
+			sess.ssrcTag = val
+		} else if key == b'm' {
+			if sess.media.Len() >= MAX_SDP_TRACKS {
+				return .Err(NewRtspError(.PayloadTooLarge, "rtsp: SDP media track count exceeds MAX_SDP_TRACKS (16)"))
+			}
+			let toks = SplitSpaceTokens(val)
+			if toks.Len() < 4 {
+				return .Err(NewRtspError(.InvalidSdp, "rtsp: malformed SDP m= line"))
+			}
+			let portStr = toks[1].Split("/")[0]
+			let portVal = match ParseU64Decimal(portStr) {
+				.Some(p) => if p <= 65535u64 {
+					p as U16
+				} else {
+					return .Err(NewRtspError(.InvalidSdp, "rtsp: SDP media port > 65535"))
+				}
+				.None => return .Err(NewRtspError(.InvalidSdp, "rtsp: invalid SDP media port"))
+			}
+			let m = SdpMedia.New(toks[0], portVal, toks[2])
+			var fi: I64 = 3
+			for fi < toks.Len() {
+				m.formats.Push(toks[fi])
+				fi += 1
+			}
+			sess.media.Push(m)
+			curMediaIdx = sess.media.Len() - 1
+		} else if key == b'a' {
+			let colonIdx = val.IndexOf(":")
+			let attrName = match colonIdx {
+				.Some(idx) => String.FromBytes(val.Bytes()[0..idx])
+				.None => val
+			}
+			let attrVal = match colonIdx {
+				.Some(idx) => String.FromBytes(val.Bytes()[idx + 1..val.Bytes().Len()])
+				.None => ""
+			}
+			let attr = SdpAttribute{ name: attrName; value: attrVal }
+			if curMediaIdx < 0 {
+				if sess.attrs.Len() >= MAX_SDP_ATTRS {
+					return .Err(NewRtspError(.PayloadTooLarge, "rtsp: SDP session attribute count exceeds 128"))
+				}
+				sess.attrs.Push(attr)
+			} else {
+				var m = sess.media[curMediaIdx]
+				if m.attrs.Len() >= MAX_SDP_ATTRS {
+					return .Err(NewRtspError(.PayloadTooLarge, "rtsp: SDP media attribute count exceeds 128"))
+				}
+				m.attrs.Push(attr)
+				if attrName == "control" {
+					m.control = attrVal
+				} else if attrName == "sendonly" || attrName == "recvonly" ||
+						attrName == "sendrecv" || attrName == "inactive" {
+					m.direction = attrName
+				} else if attrName == "rtpmap" {
+					match ParseRtpMapValue(attrVal) {
+						.Some(rm) => m.rtpMaps.Push(rm)
+						.None => {}
+					}
+				} else if attrName == "fmtp" {
+					m.fmtp.Push(attr)
+					let sprop = ExtractSpropParameterSets(attrVal)
+					if sprop.Bytes().Len() > 0 {
+						m.spropParameterSets = sprop
+					}
+				}
+				sess.media[curMediaIdx] = m
+			}
+		}
+		off = nextOff
+	}
+
+	if !hasVersion {
+		return .Err(NewRtspError(.InvalidSdp, "rtsp: SDP missing required v=0 line"))
+	}
+	.Ok(sess)
+}
+
+fun CheckSdpFieldSafe(s: String) -> Unit ! RtspError {
+	if HasCrlf(s) {
+		return .Err(NewRtspError(.HeaderInjection, "rtsp: CRLF injection detected in SDP field"))
+	}
+	.Ok(.())
+}
+
+/// Formats an `SdpSession` into canonical CRLF-delimited RFC 4566 SDP text.
+pub fun FormatSdp(sess: SdpSession) -> String ! RtspError {
+	try CheckSdpFieldSafe(sess.origin)
+	try CheckSdpFieldSafe(sess.sessionName)
+	try CheckSdpFieldSafe(sess.connection)
+	try CheckSdpFieldSafe(sess.timing)
+	try CheckSdpFieldSafe(sess.ssrcTag)
+
+	let out = List[U8].WithCapacity(512)
+	AppendStr(out, "v=0\r\n")
+	if sess.origin.Bytes().Len() > 0 {
+		AppendStr(out, "o=")
+		AppendStr(out, sess.origin)
+		AppendStr(out, "\r\n")
+	}
+	AppendStr(out, "s=")
+	AppendStr(out, if sess.sessionName.Bytes().Len() > 0 {
+		sess.sessionName
+	} else {
+		"-"
+	})
+	AppendStr(out, "\r\n")
+	if sess.connection.Bytes().Len() > 0 {
+		AppendStr(out, "c=")
+		AppendStr(out, sess.connection)
+		AppendStr(out, "\r\n")
+	}
+	AppendStr(out, "t=")
+	AppendStr(out, if sess.timing.Bytes().Len() > 0 {
+		sess.timing
+	} else {
+		"0 0"
+	})
+	AppendStr(out, "\r\n")
+
+	var ai: I64 = 0
+	for ai < sess.attrs.Len() {
+		let a = sess.attrs[ai]
+		try CheckSdpFieldSafe(a.name)
+		try CheckSdpFieldSafe(a.value)
+		AppendStr(out, "a=")
+		AppendStr(out, a.name)
+		if a.value.Bytes().Len() > 0 {
+			AppendStr(out, ":")
+			AppendStr(out, a.value)
+		}
+		AppendStr(out, "\r\n")
+		ai += 1
+	}
+
+	var mi: I64 = 0
+	for mi < sess.media.Len() {
+		let m = sess.media[mi]
+		try CheckSdpFieldSafe(m.mediaType)
+		try CheckSdpFieldSafe(m.proto)
+		AppendStr(out, "m=")
+		AppendStr(out, m.mediaType)
+		AppendStr(out, " ")
+		AppendStr(out, m.port.ToString())
+		AppendStr(out, " ")
+		AppendStr(out, m.proto)
+		var fi: I64 = 0
+		for fi < m.formats.Len() {
+			try CheckSdpFieldSafe(m.formats[fi])
+			AppendStr(out, " ")
+			AppendStr(out, m.formats[fi])
+			fi += 1
+		}
+		AppendStr(out, "\r\n")
+
+		if m.attrs.Len() > 0 {
+			var mai: I64 = 0
+			for mai < m.attrs.Len() {
+				let a = m.attrs[mai]
+				try CheckSdpFieldSafe(a.name)
+				try CheckSdpFieldSafe(a.value)
+				AppendStr(out, "a=")
+				AppendStr(out, a.name)
+				if a.value.Bytes().Len() > 0 {
+					AppendStr(out, ":")
+					AppendStr(out, a.value)
+				}
+				AppendStr(out, "\r\n")
+				mai += 1
+			}
+		} else {
+			var ri: I64 = 0
+			for ri < m.rtpMaps.Len() {
+				let rm = m.rtpMaps[ri]
+				try CheckSdpFieldSafe(rm.encoding)
+				try CheckSdpFieldSafe(rm.params)
+				AppendStr(out, "a=rtpmap:")
+				AppendStr(out, rm.payloadType.ToString())
+				AppendStr(out, " ")
+				AppendStr(out, rm.encoding)
+				AppendStr(out, "/")
+				AppendStr(out, rm.clockRate.ToString())
+				if rm.params.Bytes().Len() > 0 {
+					AppendStr(out, "/")
+					AppendStr(out, rm.params)
+				}
+				AppendStr(out, "\r\n")
+				ri += 1
+			}
+			var fmi: I64 = 0
+			for fmi < m.fmtp.Len() {
+				let f = m.fmtp[fmi]
+				try CheckSdpFieldSafe(f.value)
+				AppendStr(out, "a=fmtp:")
+				AppendStr(out, f.value)
+				AppendStr(out, "\r\n")
+				fmi += 1
+			}
+			if m.control.Bytes().Len() > 0 {
+				try CheckSdpFieldSafe(m.control)
+				AppendStr(out, "a=control:")
+				AppendStr(out, m.control)
+				AppendStr(out, "\r\n")
+			}
+			if m.direction.Bytes().Len() > 0 {
+				try CheckSdpFieldSafe(m.direction)
+				AppendStr(out, "a=")
+				AppendStr(out, m.direction)
+				AppendStr(out, "\r\n")
+			}
+		}
+		mi += 1
+	}
+
+	if sess.ssrcTag.Bytes().Len() > 0 {
+		AppendStr(out, "y=")
+		AppendStr(out, sess.ssrcTag)
+		AppendStr(out, "\r\n")
+	}
+
+	if out.Len() > MAX_SDP_BYTES {
+		return .Err(NewRtspError(.PayloadTooLarge, "rtsp: formatted SDP exceeds MAX_SDP_BYTES"))
+	}
+	.Ok(String.FromBytes(out.AsSlice()))
+}

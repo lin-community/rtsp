@@ -1,0 +1,438 @@
+//! GB/T 28181 SIP-Lite signaling (`REGISTER`/`INVITE`/`ACK`/`BYE`/`MESSAGE` Keepalive & Catalog)
+//! and ONVIF WS-Discovery (`Probe`/`ProbeMatches`) with CRLF injection protection and strict XXE rejection.
+
+import std.strings
+
+/// Hard maximum SIP message size (16 KiB).
+pub const MAX_SIP_BYTES: I64 = 16384
+
+/// Hard maximum ONVIF / GB28181 XML payload size (64 KiB).
+pub const MAX_XML_BYTES: I64 = 65536
+
+/// GB/T 28181 SIP-Lite methods.
+pub enum SipMethod {
+	Register
+	Invite
+	Ack
+	Bye
+	Message
+}
+
+def SipMethod: Eq, ToString {
+	pub fun Eq(self, other: SipMethod) -> Bool {
+		match self {
+			.Register => match other {
+				.Register => true
+				_ => false
+			}
+			.Invite => match other {
+				.Invite => true
+				_ => false
+			}
+			.Ack => match other {
+				.Ack => true
+				_ => false
+			}
+			.Bye => match other {
+				.Bye => true
+				_ => false
+			}
+			.Message => match other {
+				.Message => true
+				_ => false
+			}
+		}
+	}
+
+	pub fun ToString(self) -> String {
+		match self {
+			.Register => "REGISTER"
+			.Invite => "INVITE"
+			.Ack => "ACK"
+			.Bye => "BYE"
+			.Message => "MESSAGE"
+		}
+	}
+}
+
+pub fun ParseSipMethod(s: String) -> SipMethod ! RtspError {
+	if s == "REGISTER" {
+		return .Ok(.Register)
+	}
+	if s == "INVITE" {
+		return .Ok(.Invite)
+	}
+	if s == "ACK" {
+		return .Ok(.Ack)
+	}
+	if s == "BYE" {
+		return .Ok(.Bye)
+	}
+	if s == "MESSAGE" {
+		return .Ok(.Message)
+	}
+	.Err(NewRtspError(.UnsupportedMethod, "rtsp: unsupported SIP method"))
+}
+
+/// Parsed SIP-Lite request for GB/T 28181 signaling.
+pub struct SipRequest {
+	pub method: SipMethod
+	pub uri: String
+	pub via: String
+	pub fromHeader: String
+	pub toHeader: String
+	pub callId: String
+	pub cseq: String
+	pub contact: String
+	pub contentType: String
+	pub body: String
+}
+
+def SipRequest {
+	pub fun New(
+		method: SipMethod,
+		uri: String,
+		via: String,
+		fromHeader: String,
+		toHeader: String,
+		callId: String,
+		cseq: String,
+	) -> SipRequest {
+		SipRequest{
+			method: method
+			uri: uri
+			via: via
+			fromHeader: fromHeader
+			toHeader: toHeader
+			callId: callId
+			cseq: cseq
+			contact: ""
+			contentType: ""
+			body: ""
+		}
+	}
+}
+
+/// Serializes a GB/T 28181 SIP-Lite request with strict CRLF header-injection rejection.
+pub fun FormatSipRequest(req: SipRequest) -> String ! RtspError {
+	if HasCrlf(req.uri) || HasCrlf(req.via) || HasCrlf(req.fromHeader) ||
+			HasCrlf(req.toHeader) || HasCrlf(req.callId) || HasCrlf(req.cseq) ||
+			HasCrlf(req.contact) || HasCrlf(req.contentType) {
+		return .Err(NewRtspError(.HeaderInjection, "rtsp: CRLF injection detected in SIP header"))
+	}
+	let out = List[U8].WithCapacity(512)
+	AppendStr(out, req.method.ToString())
+	AppendStr(out, " ")
+	AppendStr(out, req.uri)
+	AppendStr(out, " SIP/2.0\r\n")
+	AppendStr(out, "Via: ")
+	AppendStr(out, req.via)
+	AppendStr(out, "\r\nFrom: ")
+	AppendStr(out, req.fromHeader)
+	AppendStr(out, "\r\nTo: ")
+	AppendStr(out, req.toHeader)
+	AppendStr(out, "\r\nCall-ID: ")
+	AppendStr(out, req.callId)
+	AppendStr(out, "\r\nCSeq: ")
+	AppendStr(out, req.cseq)
+	AppendStr(out, "\r\nMax-Forwards: 70\r\n")
+	if req.contact.Bytes().Len() > 0 {
+		AppendStr(out, "Contact: ")
+		AppendStr(out, req.contact)
+		AppendStr(out, "\r\n")
+	}
+	if req.contentType.Bytes().Len() > 0 {
+		AppendStr(out, "Content-Type: ")
+		AppendStr(out, req.contentType)
+		AppendStr(out, "\r\n")
+	}
+	let bodyBytes = req.body.Bytes()
+	AppendStr(out, "Content-Length: ")
+	AppendStr(out, bodyBytes.Len().ToString())
+	AppendStr(out, "\r\n\r\n")
+	if bodyBytes.Len() > 0 {
+		AppendSlice(out, bodyBytes)
+	}
+	if out.Len() > MAX_SIP_BYTES {
+		return .Err(NewRtspError(.PayloadTooLarge, "rtsp: SIP request exceeds 16 KiB"))
+	}
+	.Ok(String.FromBytes(out.AsSlice()))
+}
+
+/// Parses a GB/T 28181 SIP-Lite request enforcing `MAX_SIP_BYTES` and CRLF validation.
+pub fun ParseSipRequest(buf: Slice[U8]) -> SipRequest ! RtspError {
+	let n = buf.Len()
+	if n == 0 {
+		return .Err(NewRtspError(.TruncatedPacket, "rtsp: empty SIP buffer"))
+	}
+	if n > MAX_SIP_BYTES {
+		return .Err(NewRtspError(.PayloadTooLarge, "rtsp: SIP message exceeds 16 KiB"))
+	}
+	let hdrEnd = FindHeaderEnd(buf, MAX_SIP_BYTES)
+	if hdrEnd < 0 {
+		return .Err(NewRtspError(.TruncatedPacket, "rtsp: incomplete SIP headers"))
+	}
+	var lineEnd: I64 = 0
+	for lineEnd < hdrEnd && buf[lineEnd] != 0x0Du8 {
+		if buf[lineEnd] == 0x0Au8 || buf[lineEnd] == 0x00u8 {
+			return .Err(NewRtspError(.HeaderInjection, "rtsp: bare LF or NUL in SIP request line"))
+		}
+		lineEnd += 1
+	}
+	if lineEnd + 1 >= hdrEnd + 2 || buf[lineEnd + 1] != 0x0Au8 {
+		return .Err(NewRtspError(.HeaderInjection, "rtsp: bare CR in SIP request line"))
+	}
+	let toks = SplitSpaceTokens(String.FromBytes(buf[0..lineEnd]))
+	if toks.Len() != 3 || toks[2] != "SIP/2.0" {
+		return .Err(NewRtspError(.InvalidSip, "rtsp: malformed SIP/2.0 request line"))
+	}
+	let method = try ParseSipMethod(toks[0])
+	var req = SipRequest.New(method, toks[1], "", "", "", "", "")
+	var contentLen: I64 = 0
+
+	var off = lineEnd + 2
+	for off < hdrEnd {
+		var end = off
+		for end < hdrEnd && buf[end] != 0x0Du8 {
+			if buf[end] == 0x0Au8 || buf[end] == 0x00u8 {
+				return .Err(NewRtspError(.HeaderInjection, "rtsp: bare LF or NUL in SIP header"))
+			}
+			end += 1
+		}
+		if end + 1 >= hdrEnd + 2 || buf[end + 1] != 0x0Au8 {
+			return .Err(NewRtspError(.HeaderInjection, "rtsp: bare CR in SIP header"))
+		}
+		var colon: I64 = off
+		for colon < end && buf[colon] != b':' {
+			colon += 1
+		}
+		if colon == off || colon >= end {
+			return .Err(NewRtspError(.InvalidSip, "rtsp: malformed SIP header"))
+		}
+		let name = TrimAsciiSpace(String.FromBytes(buf[off..colon]))
+		let val = TrimAsciiSpace(String.FromBytes(buf[colon + 1..end]))
+		if EqAsciiIgnoreCase(name, "Via") {
+			req.via = val
+		} else if EqAsciiIgnoreCase(name, "From") {
+			req.fromHeader = val
+		} else if EqAsciiIgnoreCase(name, "To") {
+			req.toHeader = val
+		} else if EqAsciiIgnoreCase(name, "Call-ID") {
+			req.callId = val
+		} else if EqAsciiIgnoreCase(name, "CSeq") {
+			req.cseq = val
+		} else if EqAsciiIgnoreCase(name, "Contact") {
+			req.contact = val
+		} else if EqAsciiIgnoreCase(name, "Content-Type") {
+			req.contentType = val
+		} else if EqAsciiIgnoreCase(name, "Content-Length") {
+			match ParseU64Decimal(val) {
+				.Some(v) => if v <= MAX_SIP_BYTES as U64 {
+					contentLen = v as I64
+				} else {
+					return .Err(NewRtspError(.PayloadTooLarge, "rtsp: SIP Content-Length exceeds limit"))
+				}
+				.None => return .Err(NewRtspError(.InvalidSip, "rtsp: invalid SIP Content-Length"))
+			}
+		}
+		off = end + 2
+	}
+
+	let bodyOff = hdrEnd + 4
+	if !HasBytes(n, bodyOff, contentLen) {
+		return .Err(NewRtspError(.TruncatedPacket, "rtsp: truncated SIP body"))
+	}
+	if contentLen > 0 {
+		req.body = String.FromBytes(buf[bodyOff..bodyOff + contentLen])
+	}
+	.Ok(req)
+}
+
+/// Escapes XML special characters (`&`, `<`, `>`, `"`, `'`) to prevent XML injection.
+pub fun EscapeXml(s: String) -> String {
+	let b = s.Bytes()
+	let out = List[U8].WithCapacity(b.Len() + 16)
+	var i: I64 = 0
+	for i < b.Len() {
+		let c = b[i]
+		if c == b'&' {
+			AppendStr(out, "&amp;")
+		} else if c == b'<' {
+			AppendStr(out, "&lt;")
+		} else if c == b'>' {
+			AppendStr(out, "&gt;")
+		} else if c == b'"' {
+			AppendStr(out, "&quot;")
+		} else if c == b'\'' {
+			AppendStr(out, "&apos;")
+		} else {
+			out.Push(c)
+		}
+		i += 1
+	}
+	String.FromBytes(out.AsSlice())
+}
+
+/// Builds a GB/T 28181 INVITE SDP with `y=<10-digit SSRC>` and `m=video <port> RTP/AVP 96`.
+pub fun BuildGbInviteSdp(deviceId: String, recvIp: String, recvPort: U16, ssrc10: String) -> String ! RtspError {
+	if HasCrlf(deviceId) || HasCrlf(recvIp) || HasCrlf(ssrc10) {
+		return .Err(NewRtspError(.HeaderInjection, "rtsp: CRLF injection in GB28181 INVITE SDP"))
+	}
+	var sess = SdpSession.New("${deviceId} 0 0 IN IP4 ${recvIp}", "Play")
+	sess.connection = "IN IP4 ${recvIp}"
+	sess.timing = "0 0"
+	sess.ssrcTag = ssrc10
+	var m = SdpMedia.New("video", recvPort, "RTP/AVP")
+	m.formats.Push("96")
+	m.rtpMaps.Push(SdpRtpMap{
+		payloadType: 96u8
+		encoding: "PS"
+		clockRate: 90000u32
+		params: ""
+	})
+	m.direction = "recvonly"
+	sess.media.Push(m)
+	FormatSdp(sess)
+}
+
+/// Builds a GB/T 28181 MANSCDP Keepalive XML body with XML-escaped fields.
+pub fun BuildGbKeepaliveXml(sn: U32, deviceId: String, status: String) -> String {
+	let escId = EscapeXml(deviceId)
+	let escStatus = EscapeXml(status)
+	"<?xml version=\"1.0\" encoding=\"UTF-8\"?>\r\n<Notify>\r\n<CmdType>Keepalive</CmdType>\r\n<SN>${sn}</SN>\r\n<DeviceID>${escId}</DeviceID>\r\n<Status>${escStatus}</Status>\r\n</Notify>\r\n"
+}
+
+/// Builds a GB/T 28181 MANSCDP Catalog query XML body.
+pub fun BuildGbCatalogQueryXml(sn: U32, deviceId: String) -> String {
+	let escId = EscapeXml(deviceId)
+	"<?xml version=\"1.0\" encoding=\"UTF-8\"?>\r\n<Query>\r\n<CmdType>Catalog</CmdType>\r\n<SN>${sn}</SN>\r\n<DeviceID>${escId}</DeviceID>\r\n</Query>\r\n"
+}
+
+// --- ONVIF WS-Discovery (`Probe` / `ProbeMatches`, strict XXE protection) ---
+
+/// Device endpoint discovered via ONVIF WS-Discovery `ProbeMatches`.
+pub struct OnvifDevice {
+	pub uuid: String
+	pub xaddr: String
+}
+
+/// Rejects any XML containing `<!DOCTYPE` or `<!ENTITY` (case-insensitive) to block XXE attacks.
+pub fun RejectXxe(xml: String) -> Unit ! RtspError {
+	let raw = xml.Bytes()
+	if raw.Len() > MAX_XML_BYTES {
+		return .Err(NewRtspError(.PayloadTooLarge, "rtsp: XML payload exceeds MAX_XML_BYTES (64 KiB)"))
+	}
+	let lower = xml.ToAsciiLower()
+	let hasDoctype = match lower.IndexOf("<!doctype") {
+		.Some(_) => true
+		.None => false
+	}
+	let hasEntity = match lower.IndexOf("<!entity") {
+		.Some(_) => true
+		.None => false
+	}
+	if hasDoctype || hasEntity {
+		return .Err(NewRtspError(.XxeDetected, "rtsp: XXE DOCTYPE/ENTITY declaration forbidden"))
+	}
+	.Ok(.())
+}
+
+/// Builds a standard ONVIF WS-Discovery `Probe` SOAP envelope for NetworkVideoTransmitter devices.
+pub fun BuildOnvifProbe(messageId: String) -> String ! RtspError {
+	if HasCrlf(messageId) {
+		return .Err(NewRtspError(.HeaderInjection, "rtsp: invalid characters in ONVIF messageId"))
+	}
+	let escId = EscapeXml(messageId)
+	.Ok(#"<?xml version="1.0" encoding="UTF-8"?><e:Envelope xmlns:e="http://www.w3.org/2003/05/soap-envelope" xmlns:w="http://schemas.xmlsoap.org/ws/2004/08/addressing" xmlns:d="http://schemas.xmlsoap.org/ws/2005/04/discovery" xmlns:dn="http://www.onvif.org/ver10/network/wsdl"><e:Header><w:MessageID>uuid:$#{escId}</w:MessageID><w:To>urn:schemas-xmlsoap-org:ws:2005:04:discovery</w:To><w:Action>http://schemas.xmlsoap.org/ws/2005/04/discovery/Probe</w:Action></e:Header><e:Body><d:Probe><d:Types>dn:NetworkVideoTransmitter</d:Types></d:Probe></e:Body></e:Envelope>"#)
+}
+
+/// Builds a standard ONVIF WS-Discovery `ProbeMatches` SOAP envelope.
+pub fun BuildOnvifProbeMatch(
+	messageId: String,
+	relatesTo: String,
+	deviceUuid: String,
+	xaddr: String,
+) -> String ! RtspError {
+	if HasCrlf(messageId) || HasCrlf(relatesTo) || HasCrlf(deviceUuid) || HasCrlf(xaddr) {
+		return .Err(NewRtspError(.HeaderInjection, "rtsp: invalid characters in ONVIF ProbeMatch field"))
+	}
+	let escMsg = EscapeXml(messageId)
+	let escRel = EscapeXml(relatesTo)
+	let escUuid = EscapeXml(deviceUuid)
+	let escXaddr = EscapeXml(xaddr)
+	.Ok(#"<?xml version="1.0" encoding="UTF-8"?><e:Envelope xmlns:e="http://www.w3.org/2003/05/soap-envelope" xmlns:w="http://schemas.xmlsoap.org/ws/2004/08/addressing" xmlns:d="http://schemas.xmlsoap.org/ws/2005/04/discovery"><e:Header><w:MessageID>uuid:$#{escMsg}</w:MessageID><w:RelatesTo>uuid:$#{escRel}</w:RelatesTo></e:Header><e:Body><d:ProbeMatches><d:ProbeMatch><w:EndpointReference><w:Address>urn:uuid:$#{escUuid}</w:Address></w:EndpointReference><d:XAddrs>$#{escXaddr}</d:XAddrs></d:ProbeMatch></d:ProbeMatches></e:Body></e:Envelope>"#)
+}
+
+/// Extracts inner text of an XML element matching local tag name (with or without namespace prefix).
+fun ExtractXmlLocalTag(xml: String, localName: String) -> ?String {
+	let b = xml.Bytes()
+	let n = b.Len()
+	let tagB = localName.Bytes()
+	let tLen = tagB.Len()
+	var i: I64 = 0
+	for i < n {
+		if b[i] == b'<' && i + 1 < n && b[i + 1] != b'/' && b[i + 1] != b'!' && b[i + 1] != b'?' {
+			var j = i + 1
+			// Scan element name up to '>' or space or '/'
+			let nameStart = j
+			var colonPos: I64 = -1
+			for j < n && b[j] != b'>' && b[j] != b' ' && b[j] != b'\t' && b[j] != b'/' {
+				if b[j] == b':' {
+					colonPos = j
+				}
+				j += 1
+			}
+			let localStart = if colonPos >= 0 {
+				colonPos + 1
+			} else {
+				nameStart
+			}
+			let localLen = j - localStart
+			// Advance to closing '>' of opening tag
+			for j < n && b[j] != b'>' {
+				j += 1
+			}
+			if j >= n {
+				break
+			}
+			if localLen == tLen && String.FromBytes(b[localStart..localStart + tLen]) == localName {
+				let contentStart = j + 1
+				var k = contentStart
+				for k < n && b[k] != b'<' {
+					k += 1
+				}
+				return .Some(TrimAsciiSpace(String.FromBytes(b[contentStart..k])))
+			}
+			i = j + 1
+			continue
+		}
+		i += 1
+	}
+	.None
+}
+
+/// Parses an ONVIF WS-Discovery `ProbeMatches` SOAP response, enforcing XXE rejection and
+/// extracting device UUID and `XAddrs`.
+pub fun ParseOnvifProbeMatch(xml: String) -> OnvifDevice ! RtspError {
+	try RejectXxe(xml)
+	let addr = match ExtractXmlLocalTag(xml, "Address") {
+		.Some(a) => a
+		.None => return .Err(NewRtspError(.InvalidXml, "rtsp: ONVIF ProbeMatch missing EndpointReference Address"))
+	}
+	let xaddr = match ExtractXmlLocalTag(xml, "XAddrs") {
+		.Some(x) => x
+		.None => return .Err(NewRtspError(.InvalidXml, "rtsp: ONVIF ProbeMatch missing XAddrs"))
+	}
+	if addr.Bytes().Len() == 0 || xaddr.Bytes().Len() == 0 {
+		return .Err(NewRtspError(.InvalidXml, "rtsp: empty ONVIF Address or XAddrs"))
+	}
+	let prefix = "urn:uuid:"
+	let ab = addr.Bytes()
+	let pb = prefix.Bytes()
+	let uuid = if ab.Len() >= pb.Len() && String.FromBytes(ab[0..pb.Len()]) == prefix {
+		String.FromBytes(ab[pb.Len()..ab.Len()])
+	} else {
+		addr
+	}
+	.Ok(OnvifDevice{ uuid: uuid; xaddr: xaddr })
+}
