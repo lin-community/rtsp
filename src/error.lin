@@ -154,6 +154,7 @@ pub fun NewRtspError(kind: RtspErrorKind, message: String) -> RtspError {
 
 /// Overflow-safe subtraction bounds check: verifies `[off .. off + need)` fits inside `[0 .. totalLen)`.
 @Inline
+@NoGC
 pub fun HasBytes(totalLen: I64, off: I64, need: I64) -> Bool {
 	if off < 0 || need < 0 || totalLen < off {
 		return false
@@ -162,28 +163,33 @@ pub fun HasBytes(totalLen: I64, off: I64, need: I64) -> Bool {
 }
 
 @Inline
+@NoGC
 fun GetU16Be(buf: Slice[U8], off: I64) -> U16 {
 	((buf[off] as U16) << 8u16) | (buf[off + 1] as U16)
 }
 
 @Inline
+@NoGC
 fun GetU24Be(buf: Slice[U8], off: I64) -> U32 {
 	((buf[off] as U32) << 16u32) | ((buf[off + 1] as U32) << 8u32) | (buf[off + 2] as U32)
 }
 
 @Inline
+@NoGC
 fun GetU32Be(buf: Slice[U8], off: I64) -> U32 {
 	((buf[off] as U32) << 24u32) | ((buf[off + 1] as U32) << 16u32) |
 		((buf[off + 2] as U32) << 8u32) | (buf[off + 3] as U32)
 }
 
 @Inline
+@NoGC
 fun GetU32Le(buf: Slice[U8], off: I64) -> U32 {
 	(buf[off] as U32) | ((buf[off + 1] as U32) << 8u32) | ((buf[off + 2] as U32) << 16u32) |
 		((buf[off + 3] as U32) << 24u32)
 }
 
 @Inline
+@NoGC
 fun GetU64Be(buf: Slice[U8], off: I64) -> U64 {
 	((buf[off] as U64) << 56u64) | ((buf[off + 1] as U64) << 48u64) |
 		((buf[off + 2] as U64) << 40u64) | ((buf[off + 3] as U64) << 32u64) |
@@ -192,12 +198,14 @@ fun GetU64Be(buf: Slice[U8], off: I64) -> U64 {
 }
 
 @Inline
+@NoGC
 fun PutU16Be(dst: Slice[U8], off: I64, v: U16) {
 	dst[off] = ((v >> 8u16) & 0xFFu16) as U8
 	dst[off + 1] = (v & 0xFFu16) as U8
 }
 
 @Inline
+@NoGC
 fun PutU24Be(dst: Slice[U8], off: I64, v: U32) {
 	dst[off] = ((v >> 16u32) & 0xFFu32) as U8
 	dst[off + 1] = ((v >> 8u32) & 0xFFu32) as U8
@@ -205,6 +213,7 @@ fun PutU24Be(dst: Slice[U8], off: I64, v: U32) {
 }
 
 @Inline
+@NoGC
 fun PutU32Be(dst: Slice[U8], off: I64, v: U32) {
 	dst[off] = ((v >> 24u32) & 0xFFu32) as U8
 	dst[off + 1] = ((v >> 16u32) & 0xFFu32) as U8
@@ -213,6 +222,7 @@ fun PutU32Be(dst: Slice[U8], off: I64, v: U32) {
 }
 
 @Inline
+@NoGC
 fun PutU32Le(dst: Slice[U8], off: I64, v: U32) {
 	dst[off] = (v & 0xFFu32) as U8
 	dst[off + 1] = ((v >> 8u32) & 0xFFu32) as U8
@@ -271,17 +281,38 @@ fun AppendStr(out: List[U8], s: String) {
 	}
 }
 
+@NoGC
+fun CopySliceBytesUnrolled(dst: Slice[U8], src: Slice[U8]) {
+	let n = src.Len()
+	if dst.Len() < n {
+		return
+	}
+	var i: I64 = 0
+	for i + 7 < n {
+		dst[i] = src[i]
+		dst[i + 1] = src[i + 1]
+		dst[i + 2] = src[i + 2]
+		dst[i + 3] = src[i + 3]
+		dst[i + 4] = src[i + 4]
+		dst[i + 5] = src[i + 5]
+		dst[i + 6] = src[i + 6]
+		dst[i + 7] = src[i + 7]
+		i += 8
+	}
+	for i < n {
+		dst[i] = src[i]
+		i += 1
+	}
+}
+
 @Inline
 fun CopySliceInto(dst: Slice[U8], off: I64, src: Slice[U8]) -> Unit ! RtspError {
 	let n = src.Len()
 	if !HasBytes(dst.Len(), off, n) {
 		return .Err(NewRtspError(.BufferTooSmall, "rtsp: destination buffer too small"))
 	}
-	let d = dst[off..off + n]
-	var i: I64 = 0
-	for i < n {
-		d[i] = src[i]
-		i += 1
+	if n > 0 {
+		CopySliceBytesUnrolled(dst[off..off + n], src)
 	}
 	.Ok(.())
 }
@@ -327,6 +358,7 @@ pub fun Fnv1a64(data: Slice[U8]) -> U64 {
 }
 
 /// Parses an unsigned decimal integer directly from a byte slice without allocating a String.
+@NoGC
 fun ParseU64DecimalBytes(b: Slice[U8]) -> ?U64 {
 	if b.Len() == 0 || b.Len() > 20 {
 		return .None
@@ -354,13 +386,15 @@ fun ParseU64Decimal(s: String) -> ?U64 {
 }
 
 /// Case-insensitive ASCII comparison between a raw byte slice and a constant string (zero allocs).
-fun EqSliceAsciiIgnoreCase(ab: Slice[U8], b: String) -> Bool {
-	let bb = b.Bytes()
-	if ab.Len() != bb.Len() {
+@Inline
+@NoGC
+fun EqSliceBytesIgnoreCase(ab: Slice[U8], bb: Slice[U8]) -> Bool {
+	let n = ab.Len()
+	if n != bb.Len() {
 		return false
 	}
 	var i: I64 = 0
-	for i < ab.Len() {
+	for i < n {
 		var ca = ab[i]
 		var cb = bb[i]
 		if ca >= b'A' && ca <= b'Z' {
@@ -377,20 +411,31 @@ fun EqSliceAsciiIgnoreCase(ab: Slice[U8], b: String) -> Bool {
 	true
 }
 
-/// Exact byte-slice equality against a string (zero allocs).
-fun EqSliceStr(ab: Slice[U8], b: String) -> Bool {
-	let bb = b.Bytes()
-	if ab.Len() != bb.Len() {
+fun EqSliceAsciiIgnoreCase(ab: Slice[U8], b: String) -> Bool {
+	EqSliceBytesIgnoreCase(ab, b.Bytes())
+}
+
+/// Exact byte-slice equality against a byte slice (zero allocs).
+@Inline
+@NoGC
+fun EqSliceBytes(ab: Slice[U8], bb: Slice[U8]) -> Bool {
+	let n = ab.Len()
+	if n != bb.Len() {
 		return false
 	}
 	var i: I64 = 0
-	for i < ab.Len() {
+	for i < n {
 		if ab[i] != bb[i] {
 			return false
 		}
 		i += 1
 	}
 	true
+}
+
+/// Exact byte-slice equality against a string (zero allocs).
+fun EqSliceStr(ab: Slice[U8], b: String) -> Bool {
+	EqSliceBytes(ab, b.Bytes())
 }
 
 /// Parses an unsigned hexadecimal integer (up to 16 hex digits).
@@ -455,5 +500,8 @@ fun TrimAsciiSpace(s: String) -> String {
 	for end > start && (b[end - 1] == b' ' || b[end - 1] == b'\t' || b[end - 1] == b'\r' || b[end - 1] == b'\n') {
 		end -= 1
 	}
-	String.FromBytes(b[start..end])
+	if start == 0 && end == b.Len() {
+		return s
+	}
+	s[start..end]
 }

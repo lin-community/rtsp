@@ -244,6 +244,8 @@ def RtmpChunkDemuxer {
 	pub fun FeedInto(var self, buf: Slice[U8], out: List[RtmpMessage]) -> I64 ! RtspError {
 		let n = buf.Len()
 		var off: I64 = 0
+		var cachedIdx: I64 = -1
+		var cachedCsid: U32 = 0u32
 		for off < n {
 			let startOff = off
 			let basic = buf[off]
@@ -264,7 +266,14 @@ def RtmpChunkDemuxer {
 				off += 2
 			}
 
-			let sIdx = try self.FindOrCreateStream(csid)
+			let sIdx = if cachedIdx >= 0 && cachedCsid == csid {
+				cachedIdx
+			} else {
+				let found = try self.FindOrCreateStream(csid)
+				cachedIdx = found
+				cachedCsid = csid
+				found
+			}
 			var st = self.streams[sIdx]
 			if fmt != 0u8 && !st.initialized {
 				return .Err(NewRtspError(.InvalidRtmp, "rtsp: RTMP chunk fmt != 0 on uninitialized stream"))

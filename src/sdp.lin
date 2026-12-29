@@ -98,7 +98,7 @@ fun SplitSpaceTokens(s: String) -> List[String] {
 			i += 1
 		}
 		if i > start {
-			out.Push(String.FromBytes(b[start..i]))
+			out.Push(s[start..i])
 		}
 	}
 	out
@@ -198,7 +198,7 @@ pub fun ParseSdp(text: String) -> SdpSession ! RtspError {
 			return .Err(NewRtspError(.InvalidSdp, "rtsp: malformed SDP line (missing '<type>=')"))
 		}
 		let key = raw[off]
-		let val = String.FromBytes(raw[off + 2..lineEnd])
+		let val = text[off + 2..lineEnd]
 
 		if key == b'v' {
 			let vOpt = ParseU64Decimal(val)
@@ -251,11 +251,11 @@ pub fun ParseSdp(text: String) -> SdpSession ! RtspError {
 		} else if key == b'a' {
 			let colonIdx = val.IndexOf(":")
 			let attrName = match colonIdx {
-				.Some(idx) => String.FromBytes(val.Bytes()[0..idx])
+				.Some(idx) => val[0..idx]
 				.None => val
 			}
 			let attrVal = match colonIdx {
-				.Some(idx) => String.FromBytes(val.Bytes()[idx + 1..val.Bytes().Len()])
+				.Some(idx) => val[idx + 1..val.Len()]
 				.None => ""
 			}
 			let attr = SdpAttribute{ name: attrName; value: attrVal }

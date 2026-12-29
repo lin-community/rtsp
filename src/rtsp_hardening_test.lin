@@ -214,3 +214,68 @@ fun TestConcurrentRtspRtpRtmpRaceStress(t: ^testing.Test) {
 		wi += 1
 	}
 }
+
+@Test
+fun TestZeroCopyParsersCopyBoundsAndInterleavedRtmpCsids(t: ^testing.Test) {
+	// 1. CopySliceInto: 0-byte, unrolled + tail exact-fit, and overflow rejection.
+	let dst = MakeZeroBuf(19)
+	t.AssertOk(CopySliceInto(dst.AsSlice(), 0, b""))
+	let payload = b"0123456789abcdefXYZ"
+	t.AssertOk(CopySliceInto(dst.AsSlice(), 0, payload))
+	t.Equal(String.FromBytes(dst.AsSlice()), "0123456789abcdefXYZ")
+	t.Equal(t.AssertErr(CopySliceInto(dst.AsSlice(), 1, payload)).kind, RtspErrorKind.BufferTooSmall)
+
+	// 2. All 9 RTSP methods + mixed-case headers + Session `;timeout=` stripping.
+	let methods: Array[String, 9] = [
+		"OPTIONS", "DESCRIBE", "ANNOUNCE", "SETUP", "PLAY", "PAUSE", "RECORD", "TEARDOWN",
+		"GET_PARAMETER",
+	]
+	var mi: I64 = 0
+	for mi < 9 {
+		let wire = methods[mi] + " rtsp://cam/live/0 RTSP/1.0\r\ncSeQ: " + (mi + 1).ToString() +
+			"\r\nsEsSiOn: SESS42 ;timeout=60\r\ncOnTeNt-LeNgTh: 4\r\n\r\nBODY"
+		let req = t.AssertOk(ParseRtspRequest(wire.Bytes()))
+		t.Equal(req.cseq, (mi + 1) as U32)
+		t.Equal(req.uri, "rtsp://cam/live/0")
+		t.Equal(req.session, "SESS42")
+		t.Equal(String.FromBytes(req.body.AsSlice()), "BODY")
+		mi += 1
+	}
+	let respWire = "RTSP/1.0 200 OK\r\nCSEQ: 9\r\nSESSION: AB12;timeout=30\r\nContent-Length: 3\r\n\r\nxyz"
+	let resp = t.AssertOk(ParseRtspResponse(respWire.Bytes()))
+	t.Equal(resp.statusCode, 200u16)
+	t.Equal(resp.reason, "OK")
+	t.Equal(resp.cseq, 9u32)
+	t.Equal(resp.session, "AB12")
+	t.Equal(String.FromBytes(resp.body.AsSlice()), "xyz")
+
+	// 3. SDP zero-copy parsing preserves rtpmap/fmtp/control/direction attributes.
+	let sdpText = "v=0\r\no=- 1 1 IN IP4 127.0.0.1\r\ns=cam\r\nc=IN IP4 0.0.0.0\r\nt=0 0\r\n" + "m=video 0 RTP/AVP 96\r\na=rtpmap:96 H264/90000\r\na=fmtp:96 packetization-mode=1\r\na=control:trackID=0\r\na=recvonly\r\n"
+	let sdp = t.AssertOk(ParseSdp(sdpText))
+	t.Equal(sdp.media.Len(), 1)
+	t.Equal(sdp.media[0].control, "trackID=0")
+	t.Equal(sdp.media[0].direction, "recvonly")
+	t.Equal(sdp.media[0].rtpMaps.Len(), 1)
+	t.Equal(sdp.media[0].rtpMaps[0].payloadType, 96u8)
+	t.Equal(sdp.media[0].rtpMaps[0].encoding, "H264")
+
+	// 4. RtmpChunkDemuxer interleaved CSIDs exercise both cached hit and cache-miss paths.
+	let payA = MakeZeroBuf(300)
+	FillPattern(payA.AsSlice(), 0x1111u32)
+	let payB = MakeZeroBuf(300)
+	FillPattern(payB.AsSlice(), 0x2222u32)
+	let wireA = t.AssertOk(MuxRtmpMessage(4u32, 100u32, RTMP_MSG_VIDEO, 1u32, payA.AsSlice(), 128))
+	let wireB = t.AssertOk(MuxRtmpMessage(6u32, 200u32, RTMP_MSG_AUDIO, 1u32, payB.AsSlice(), 128))
+	let combined = List[U8].WithCapacity(wireA.Len() + wireB.Len())
+	combined.AppendSlice(wireA.AsSlice())
+	combined.AppendSlice(wireB.AsSlice())
+	var demux = RtmpChunkDemuxer.New()
+	let out: List[RtmpMessage] = []
+	let consumed = t.AssertOk(demux.FeedInto(combined.AsSlice(), out))
+	t.Equal(consumed, combined.Len())
+	t.Equal(out.Len(), 2)
+	t.Equal(out[0].csid, 4u32)
+	t.Equal(out[0].payload.Len(), 300)
+	t.Equal(out[1].csid, 6u32)
+	t.Equal(out[1].payload.Len(), 300)
+}

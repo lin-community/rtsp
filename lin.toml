@@ -1,6 +1,6 @@
 [package]
 name = "rtsp"
-version = "0.1.1"
+version = "0.1.2"
 lin = ">=0.22.0-rc.1"
 entry = "src"
 description = "Pure-Lin zero-dependency RTSP 1.0, RTMP 1.0, RTP/RTCP, SDP, H.264 FU-A, HTTP-FLV, GB/T 28181, and ONVIF streaming protocol core."

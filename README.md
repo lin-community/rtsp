@@ -43,15 +43,15 @@ fun ParseIncomingRtp(wire: Slice[U8]) -> I64 {
 
 ## Benchmarks
 
-Measured with `lin bench --samples 5 --compare p3_base .` on `aarch64-macos` (`lin 0.22.0-dev`):
+Measured with `lin bench . --samples 5 --time 200ms` on `aarch64-macos` (`Lin 0.22.0-rc.1`, 100% safe pure Lin / zero `unsafe`):
 
-| Benchmark | Baseline (`p3_base`) | Optimized | Delta | Throughput | B/op | allocs/op |
+| Benchmark | `0.1.1` Baseline | `0.1.2` Optimized | Speedup | Throughput | B/op | allocs/op |
 | :--- | ---: | ---: | ---: | ---: | ---: | ---: |
-| `BenchRtpParseBuild` | `1.3 us` | `1.3 us` | `+1.1%` | `907.5 MB/s` | `0 B` | `0` |
-| `BenchH264FuAReassembly64KB` | `959.8 us` (`65.1 MB/s`) | `6.2 us` | `-99.4%` | `9.85 GB/s` | `64.0 KB` | `2` |
-| `BenchRtspRequestParse` | `3.4 us` (`881 B / 26 allocs`) | `2.7 us` | `-18.8%` | `67.0 MB/s` | `613 B` | `13` |
-| `BenchRtmpChunkDemux16KB` | `239.2 us` (`65.3 MB/s`) | `1.8 us` | `-99.2%` | `8.44 GB/s` | `16.1 KB` | `4` |
-| `BenchFlvTagMux` | `3.7 us` | `3.7 us` | `+0.4%` | `1.02 GB/s` | `0 B` | `0` |
+| `BenchRtpParseBuild` | `991.0 ns` | `619.5 ns` | `1.60x` | `1.82 GB/s` | `0 B` | `0` |
+| `BenchH264FuAReassembly64KB` | `6.6 us` | `5.5 us` | `1.20x` | `11.02 GB/s` | `64.0 KB` | `2` |
+| `BenchRtspRequestParse` | `2.5 us` (`611 B / 13a`) | `1.6 us` | `1.56x` | `116.1 MB/s` | `560 B` | `5` |
+| `BenchRtmpChunkDemux16KB` | `3.1 us` | `1.8 us` | `1.72x` | `8.45 GB/s` | `16.1 KB` | `4` |
+| `BenchFlvTagMux` | `3.4 us` | `1.5 us` | `2.27x` | `2.51 GB/s` | `0 B` | `0` |
 
 ## License
 

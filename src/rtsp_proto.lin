@@ -89,31 +89,37 @@ def RtspMethod: Eq, ToString {
 }
 
 fun ParseRtspMethodBytes(b: Slice[U8]) -> RtspMethod ! RtspError {
-	if EqSliceStr(b, "OPTIONS") {
-		return .Ok(.Options)
-	}
-	if EqSliceStr(b, "DESCRIBE") {
-		return .Ok(.Describe)
-	}
-	if EqSliceStr(b, "ANNOUNCE") {
-		return .Ok(.Announce)
-	}
-	if EqSliceStr(b, "SETUP") {
-		return .Ok(.Setup)
-	}
-	if EqSliceStr(b, "PLAY") {
-		return .Ok(.Play)
-	}
-	if EqSliceStr(b, "PAUSE") {
-		return .Ok(.Pause)
-	}
-	if EqSliceStr(b, "RECORD") {
-		return .Ok(.Record)
-	}
-	if EqSliceStr(b, "TEARDOWN") {
-		return .Ok(.Teardown)
-	}
-	if EqSliceStr(b, "GET_PARAMETER") {
+	let n = b.Len()
+	if n == 4 {
+		if EqSliceBytes(b, b"PLAY") {
+			return .Ok(.Play)
+		}
+	} else if n == 5 {
+		if EqSliceBytes(b, b"SETUP") {
+			return .Ok(.Setup)
+		}
+		if EqSliceBytes(b, b"PAUSE") {
+			return .Ok(.Pause)
+		}
+	} else if n == 6 {
+		if EqSliceBytes(b, b"RECORD") {
+			return .Ok(.Record)
+		}
+	} else if n == 7 {
+		if EqSliceBytes(b, b"OPTIONS") {
+			return .Ok(.Options)
+		}
+	} else if n == 8 {
+		if EqSliceBytes(b, b"DESCRIBE") {
+			return .Ok(.Describe)
+		}
+		if EqSliceBytes(b, b"ANNOUNCE") {
+			return .Ok(.Announce)
+		}
+		if EqSliceBytes(b, b"TEARDOWN") {
+			return .Ok(.Teardown)
+		}
+	} else if n == 13 && EqSliceBytes(b, b"GET_PARAMETER") {
 		return .Ok(.GetParameter)
 	}
 	.Err(NewRtspError(.UnsupportedMethod, "rtsp: unsupported RTSP method"))
@@ -219,6 +225,7 @@ def RtspResponse {
 	}
 }
 
+@NoGC
 fun FindHeaderEnd(buf: Slice[U8], maxScan: I64) -> I64 {
 	let limit = if buf.Len() < maxScan {
 		buf.Len()
@@ -250,7 +257,7 @@ pub fun ParseRtspRequest(buf: Slice[U8]) -> RtspRequest ! RtspError {
 		return .Err(NewRtspError(.TruncatedPacket, "rtsp: incomplete RTSP request headers"))
 	}
 
-	// Parse request line directly on byte slices: METHOD SP URI SP RTSP/1.0 (zero SplitSpaceTokens allocs)
+	// Parse request line directly on byte slices: METHOD SP URI SP RTSP/1.0
 	var lineEnd: I64 = 0
 	for lineEnd < hdrEnd && buf[lineEnd] != 0x0Du8 {
 		if buf[lineEnd] == 0x0Au8 || buf[lineEnd] == 0x00u8 {
@@ -293,12 +300,27 @@ pub fun ParseRtspRequest(buf: Slice[U8]) -> RtspRequest ! RtspError {
 		return .Err(NewRtspError(.InvalidHeader, "rtsp: malformed RTSP request line"))
 	}
 	let method = try ParseRtspMethodBytes(buf[mStart..mEnd])
-	if !EqSliceStr(buf[vStart..vEnd], "RTSP/1.0") {
+	if !EqSliceBytes(buf[vStart..vEnd], b"RTSP/1.0") {
 		return .Err(NewRtspError(.InvalidVersion, "rtsp: unsupported RTSP version"))
 	}
-	let uri = String.FromBytes(buf[uStart..uEnd])
 
-	var req = RtspRequest.New(method, uri, 0u32)
+	// Single copy of the entire header block; all URI / header names & values are zero-copy slices!
+	let hdrText = String.FromBytes(buf[0..hdrEnd])
+	let uri = hdrText[uStart..uEnd]
+
+	var req = RtspRequest{
+		method: method
+		uri: uri
+		version: "RTSP/1.0"
+		cseq: 0u32
+		session: ""
+		transport: ""
+		range: ""
+		authorization: ""
+		headers: List[RtspHeader].WithCapacity(8)
+		body: List[U8].New()
+		consumedBytes: 0
+	}
 	var contentLen: I64 = 0
 	var hasContentLen = false
 	var hasCseq = false
@@ -325,7 +347,6 @@ pub fun ParseRtspRequest(buf: Slice[U8]) -> RtspRequest ! RtspError {
 		if colon == off || colon >= end {
 			return .Err(NewRtspError(.InvalidHeader, "rtsp: missing ':' in RTSP header"))
 		}
-		// Trim byte bounds before allocating strings (halves per-header allocations)
 		var ns = off
 		var ne = colon
 		for ns < ne && (buf[ns] == b' ' || buf[ns] == b'\t') {
@@ -345,11 +366,12 @@ pub fun ParseRtspRequest(buf: Slice[U8]) -> RtspRequest ! RtspError {
 
 		let nameSlice = buf[ns..ne]
 		let valSlice = buf[vs..ve]
-		let name = String.FromBytes(nameSlice)
-		let value = String.FromBytes(valSlice)
+		let name = hdrText[ns..ne]
+		let value = hdrText[vs..ve]
 		req.headers.Push(RtspHeader{ name: name; value: value })
 
-		if EqSliceAsciiIgnoreCase(nameSlice, "CSeq") {
+		let nameLen = ne - ns
+		if nameLen == 4 && EqSliceBytesIgnoreCase(nameSlice, b"cseq") {
 			match ParseU64DecimalBytes(valSlice) {
 				.Some(v) => if v <= 4294967295u64 {
 					req.cseq = v as U32
@@ -359,7 +381,7 @@ pub fun ParseRtspRequest(buf: Slice[U8]) -> RtspRequest ! RtspError {
 				}
 				.None => return .Err(NewRtspError(.InvalidHeader, "rtsp: invalid CSeq"))
 			}
-		} else if EqSliceAsciiIgnoreCase(nameSlice, "Session") {
+		} else if nameLen == 7 && EqSliceBytesIgnoreCase(nameSlice, b"session") {
 			var se = vs
 			for se < ve && buf[se] != b';' {
 				se += 1
@@ -367,18 +389,14 @@ pub fun ParseRtspRequest(buf: Slice[U8]) -> RtspRequest ! RtspError {
 			for se > vs && (buf[se - 1] == b' ' || buf[se - 1] == b'\t') {
 				se -= 1
 			}
-			req.session = if se == ve {
-				value
-			} else {
-				String.FromBytes(buf[vs..se])
-			}
-		} else if EqSliceAsciiIgnoreCase(nameSlice, "Transport") {
+			req.session = if se == ve { value } else { hdrText[vs..se] }
+		} else if nameLen == 9 && EqSliceBytesIgnoreCase(nameSlice, b"transport") {
 			req.transport = value
-		} else if EqSliceAsciiIgnoreCase(nameSlice, "Range") {
+		} else if nameLen == 5 && EqSliceBytesIgnoreCase(nameSlice, b"range") {
 			req.range = value
-		} else if EqSliceAsciiIgnoreCase(nameSlice, "Authorization") {
+		} else if nameLen == 13 && EqSliceBytesIgnoreCase(nameSlice, b"authorization") {
 			req.authorization = value
-		} else if EqSliceAsciiIgnoreCase(nameSlice, "Content-Length") {
+		} else if nameLen == 14 && EqSliceBytesIgnoreCase(nameSlice, b"content-length") {
 			if hasContentLen {
 				return .Err(NewRtspError(.HeaderInjection, "rtsp: duplicate Content-Length header"))
 			}
@@ -491,25 +509,35 @@ pub fun ParseRtspResponse(buf: Slice[U8]) -> RtspResponse ! RtspError {
 	if lineEnd + 1 >= hdrEnd + 2 || buf[lineEnd + 1] != 0x0Au8 {
 		return .Err(NewRtspError(.HeaderInjection, "rtsp: bare CR in status line"))
 	}
-	let statusLine = String.FromBytes(buf[0..lineEnd])
-	let sp1 = match statusLine.IndexOf(" ") {
-		.Some(i) => i
-		.None => return .Err(NewRtspError(.InvalidHeader, "rtsp: malformed RTSP status line"))
+	// Single copy of the entire response header block; all slices are zero-copy.
+	var sp1: I64 = -1
+	var k: I64 = 0
+	for k < lineEnd {
+		if buf[k] == b' ' {
+			sp1 = k
+			break
+		}
+		k += 1
 	}
-	let sb = statusLine.Bytes()
-	let ver = String.FromBytes(sb[0..sp1])
-	if ver != "RTSP/1.0" {
+	if sp1 < 0 {
+		return .Err(NewRtspError(.InvalidHeader, "rtsp: malformed RTSP status line"))
+	}
+	if !EqSliceBytes(buf[0..sp1], b"RTSP/1.0") {
 		return .Err(NewRtspError(.InvalidVersion, "rtsp: unsupported RTSP response version"))
 	}
-	let rest = String.FromBytes(sb[sp1 + 1..sb.Len()])
-	let sp2 = match rest.IndexOf(" ") {
-		.Some(i) => i
-		.None => return .Err(NewRtspError(.InvalidHeader, "rtsp: missing RTSP reason phrase"))
+	var sp2: I64 = -1
+	k = sp1 + 1
+	for k < lineEnd {
+		if buf[k] == b' ' {
+			sp2 = k
+			break
+		}
+		k += 1
 	}
-	let rb = rest.Bytes()
-	let codeStr = String.FromBytes(rb[0..sp2])
-	let reason = String.FromBytes(rb[sp2 + 1..rb.Len()])
-	let statusCode = match ParseU64Decimal(codeStr) {
+	if sp2 < 0 {
+		return .Err(NewRtspError(.InvalidHeader, "rtsp: missing RTSP reason phrase"))
+	}
+	let statusCode = match ParseU64DecimalBytes(buf[sp1 + 1..sp2]) {
 		.Some(v) => if v >= 100u64 && v <= 599u64 {
 			v as U16
 		} else {
@@ -518,6 +546,8 @@ pub fun ParseRtspResponse(buf: Slice[U8]) -> RtspResponse ! RtspError {
 		.None => return .Err(NewRtspError(.InvalidHeader, "rtsp: invalid RTSP status code"))
 	}
 
+	let hdrText = String.FromBytes(buf[0..hdrEnd])
+	let reason = hdrText[sp2 + 1..lineEnd]
 	var resp = RtspResponse.New(statusCode, reason, 0u32)
 	var contentLen: I64 = 0
 	var hasContentLen = false
@@ -543,11 +573,30 @@ pub fun ParseRtspResponse(buf: Slice[U8]) -> RtspResponse ! RtspError {
 		if colon == off || colon >= end {
 			return .Err(NewRtspError(.InvalidHeader, "rtsp: malformed RTSP response header"))
 		}
-		let name = TrimAsciiSpace(String.FromBytes(buf[off..colon]))
-		let value = TrimAsciiSpace(String.FromBytes(buf[colon + 1..end]))
+		var ns = off
+		var ne = colon
+		for ns < ne && (buf[ns] == b' ' || buf[ns] == b'\t') {
+			ns += 1
+		}
+		for ne > ns && (buf[ne - 1] == b' ' || buf[ne - 1] == b'\t') {
+			ne -= 1
+		}
+		var vs = colon + 1
+		var ve = end
+		for vs < ve && (buf[vs] == b' ' || buf[vs] == b'\t') {
+			vs += 1
+		}
+		for ve > vs && (buf[ve - 1] == b' ' || buf[ve - 1] == b'\t') {
+			ve -= 1
+		}
+		let nameSlice = buf[ns..ne]
+		let valSlice = buf[vs..ve]
+		let name = hdrText[ns..ne]
+		let value = hdrText[vs..ve]
 		resp.headers.Push(RtspHeader{ name: name; value: value })
-		if EqAsciiIgnoreCase(name, "CSeq") {
-			match ParseU64Decimal(value) {
+		let nameLen = ne - ns
+		if nameLen == 4 && EqSliceBytesIgnoreCase(nameSlice, b"cseq") {
+			match ParseU64DecimalBytes(valSlice) {
 				.Some(v) => if v <= 4294967295u64 {
 					resp.cseq = v as U32
 				} else {
@@ -555,17 +604,20 @@ pub fun ParseRtspResponse(buf: Slice[U8]) -> RtspResponse ! RtspError {
 				}
 				.None => return .Err(NewRtspError(.InvalidHeader, "rtsp: invalid response CSeq"))
 			}
-		} else if EqAsciiIgnoreCase(name, "Session") {
-			let semi = value.IndexOf(";")
-			resp.session = match semi {
-				.Some(idx) => TrimAsciiSpace(String.FromBytes(value.Bytes()[0..idx]))
-				.None => value
+		} else if nameLen == 7 && EqSliceBytesIgnoreCase(nameSlice, b"session") {
+			var se = vs
+			for se < ve && buf[se] != b';' {
+				se += 1
 			}
-		} else if EqAsciiIgnoreCase(name, "Content-Length") {
+			for se > vs && (buf[se - 1] == b' ' || buf[se - 1] == b'\t') {
+				se -= 1
+			}
+			resp.session = if se == ve { value } else { hdrText[vs..se] }
+		} else if nameLen == 14 && EqSliceBytesIgnoreCase(nameSlice, b"content-length") {
 			if hasContentLen {
 				return .Err(NewRtspError(.HeaderInjection, "rtsp: duplicate response Content-Length header"))
 			}
-			match ParseU64Decimal(value) {
+			match ParseU64DecimalBytes(valSlice) {
 				.Some(v) => if v <= MAX_SDP_BYTES as U64 {
 					contentLen = v as I64
 					hasContentLen = true
