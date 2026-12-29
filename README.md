@@ -1,5 +1,7 @@
 # rtsp
 
+English | [简体中文](README.zh-CN.md)
+
 Pure-Lin, zero-external-dependency streaming and IP-camera protocol core supporting **RTSP 1.0**, **RTMP 1.0**, **RTP / RTCP**, **SDP**, **H.264 FU-A / STAP-A**, **HTTP-FLV**, **GB/T 28181 SIP-Lite**, and **ONVIF WS-Discovery**. 100% safe pure Lin (zero `unsafe`, zero FFI), compiling cleanly on native (`x86_64` / `aarch64`), `wasm32-wasi`, and `js-none`.
 
 ## Features

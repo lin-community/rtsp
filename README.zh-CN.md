@@ -1,5 +1,7 @@
 # rtsp
 
+[English](README.md) | 简体中文
+
 纯 Lin、零外部依赖的流媒体与安防推拉流协议核，完整实现 **RTSP 1.0**、**RTMP 1.0**、**RTP / RTCP**、**SDP**、**H.264 FU-A / STAP-A**、**HTTP-FLV**、**GB/T 28181 SIP-Lite** 与 **ONVIF WS-Discovery**。100% 安全纯 Lin（零 `unsafe`、零 FFI），在原生（`x86_64` / `aarch64`）、`wasm32-wasi` 与 `js-none` 目标下零警告通过编译。
 
 ## 特性
