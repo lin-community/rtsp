@@ -300,6 +300,7 @@ pub fun ParseRtspRequest(buf: Slice[U8]) -> RtspRequest ! RtspError {
 
 	var req = RtspRequest.New(method, uri, 0u32)
 	var contentLen: I64 = 0
+	var hasContentLen = false
 	var hasCseq = false
 
 	var off = lineEnd + 2
@@ -378,9 +379,13 @@ pub fun ParseRtspRequest(buf: Slice[U8]) -> RtspRequest ! RtspError {
 		} else if EqSliceAsciiIgnoreCase(nameSlice, "Authorization") {
 			req.authorization = value
 		} else if EqSliceAsciiIgnoreCase(nameSlice, "Content-Length") {
+			if hasContentLen {
+				return .Err(NewRtspError(.HeaderInjection, "rtsp: duplicate Content-Length header"))
+			}
 			match ParseU64DecimalBytes(valSlice) {
 				.Some(v) => if v <= MAX_SDP_BYTES as U64 {
 					contentLen = v as I64
+					hasContentLen = true
 				} else {
 					return .Err(NewRtspError(.PayloadTooLarge, "rtsp: Content-Length exceeds limit"))
 				}
@@ -515,6 +520,7 @@ pub fun ParseRtspResponse(buf: Slice[U8]) -> RtspResponse ! RtspError {
 
 	var resp = RtspResponse.New(statusCode, reason, 0u32)
 	var contentLen: I64 = 0
+	var hasContentLen = false
 	var off = lineEnd + 2
 	for off < hdrEnd {
 		var end = off
@@ -526,6 +532,9 @@ pub fun ParseRtspResponse(buf: Slice[U8]) -> RtspResponse ! RtspError {
 		}
 		if end + 1 >= hdrEnd + 2 || buf[end + 1] != 0x0Au8 {
 			return .Err(NewRtspError(.HeaderInjection, "rtsp: bare CR in RTSP response header"))
+		}
+		if resp.headers.Len() >= MAX_RTSP_HEADERS {
+			return .Err(NewRtspError(.PayloadTooLarge, "rtsp: too many RTSP response headers"))
 		}
 		var colon: I64 = off
 		for colon < end && buf[colon] != b':' {
@@ -541,8 +550,10 @@ pub fun ParseRtspResponse(buf: Slice[U8]) -> RtspResponse ! RtspError {
 			match ParseU64Decimal(value) {
 				.Some(v) => if v <= 4294967295u64 {
 					resp.cseq = v as U32
+				} else {
+					return .Err(NewRtspError(.InvalidHeader, "rtsp: response CSeq overflow"))
 				}
-				.None => {}
+				.None => return .Err(NewRtspError(.InvalidHeader, "rtsp: invalid response CSeq"))
 			}
 		} else if EqAsciiIgnoreCase(name, "Session") {
 			let semi = value.IndexOf(";")
@@ -551,9 +562,13 @@ pub fun ParseRtspResponse(buf: Slice[U8]) -> RtspResponse ! RtspError {
 				.None => value
 			}
 		} else if EqAsciiIgnoreCase(name, "Content-Length") {
+			if hasContentLen {
+				return .Err(NewRtspError(.HeaderInjection, "rtsp: duplicate response Content-Length header"))
+			}
 			match ParseU64Decimal(value) {
 				.Some(v) => if v <= MAX_SDP_BYTES as U64 {
 					contentLen = v as I64
+					hasContentLen = true
 				} else {
 					return .Err(NewRtspError(.PayloadTooLarge, "rtsp: response Content-Length exceeds limit"))
 				}
