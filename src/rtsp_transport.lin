@@ -1,0 +1,266 @@
+//! RFC 2326 RTSP `Transport` header codec and TCP `$` interleaved binary framing.
+
+import std.strings
+
+/// Parsed RTSP `Transport` header parameters.
+pub struct RtspTransport {
+	pub isTcp: Bool
+	pub unicast: Bool
+	pub interleavedRtp: U8
+	pub interleavedRtcp: U8
+	pub clientRtpPort: U16
+	pub clientRtcpPort: U16
+	pub serverRtpPort: U16
+	pub serverRtcpPort: U16
+	pub hasSsrc: Bool
+	pub ssrc: U32
+	pub mode: String
+}
+
+def RtspTransport {
+	pub fun TcpInterleaved(rtpCh: U8, rtcpCh: U8) -> RtspTransport {
+		RtspTransport{
+			isTcp: true
+			unicast: true
+			interleavedRtp: rtpCh
+			interleavedRtcp: rtcpCh
+			clientRtpPort: 0u16
+			clientRtcpPort: 0u16
+			serverRtpPort: 0u16
+			serverRtcpPort: 0u16
+			hasSsrc: false
+			ssrc: 0u32
+			mode: ""
+		}
+	}
+
+	pub fun Udp(clientRtp: U16, clientRtcp: U16, serverRtp: U16, serverRtcp: U16) -> RtspTransport {
+		RtspTransport{
+			isTcp: false
+			unicast: true
+			interleavedRtp: 0u8
+			interleavedRtcp: 0u8
+			clientRtpPort: clientRtp
+			clientRtcpPort: clientRtcp
+			serverRtpPort: serverRtp
+			serverRtcpPort: serverRtcp
+			hasSsrc: false
+			ssrc: 0u32
+			mode: ""
+		}
+	}
+}
+
+fun ParsePortPair(s: String) -> ?Array[U16, 2] {
+	let parts = s.Split("-")
+	if parts.Len() < 1 || parts.Len() > 2 {
+		return .None
+	}
+	let p0 = match ParseU64Decimal(parts[0]) {
+		.Some(v) => if v <= 65535u64 {
+			v as U16
+		} else {
+			return .None
+		}
+		.None => return .None
+	}
+	let p1 = if parts.Len() == 2 {
+		match ParseU64Decimal(parts[1]) {
+			.Some(v) => if v <= 65535u64 {
+				v as U16
+			} else {
+				return .None
+			}
+			.None => return .None
+		}
+	} else {
+		p0 + 1u16
+	}
+	var out: Array[U16, 2] = Array.Zero()
+	out[0] = p0
+	out[1] = p1
+	.Some(out)
+}
+
+fun ApplyTransportParam(var tr: RtspTransport, k: String, v: String) -> Unit ! RtspError {
+	if k == "interleaved" {
+		let pair = match ParsePortPair(v) {
+			.Some(p) => p
+			.None => return .Err(NewRtspError(.InvalidHeader, "rtsp: invalid interleaved channels"))
+		}
+		if pair[0] > 255u16 || pair[1] > 255u16 {
+			return .Err(NewRtspError(.InvalidHeader, "rtsp: interleaved channel > 255"))
+		}
+		tr.interleavedRtp = pair[0] as U8
+		tr.interleavedRtcp = pair[1] as U8
+	} else if k == "client_port" {
+		let pair = match ParsePortPair(v) {
+			.Some(p) => p
+			.None => return .Err(NewRtspError(.InvalidHeader, "rtsp: invalid client_port"))
+		}
+		tr.clientRtpPort = pair[0]
+		tr.clientRtcpPort = pair[1]
+	} else if k == "server_port" {
+		let pair = match ParsePortPair(v) {
+			.Some(p) => p
+			.None => return .Err(NewRtspError(.InvalidHeader, "rtsp: invalid server_port"))
+		}
+		tr.serverRtpPort = pair[0]
+		tr.serverRtcpPort = pair[1]
+	} else if k == "ssrc" {
+		let sv = match ParseU64Hex(v) {
+			.Some(x) => x
+			.None => return .Err(NewRtspError(.InvalidHeader, "rtsp: non-hex ssrc"))
+		}
+		if sv > 4294967295u64 {
+			return .Err(NewRtspError(.InvalidHeader, "rtsp: invalid ssrc"))
+		}
+		tr.hasSsrc = true
+		tr.ssrc = sv as U32
+	} else if k == "mode" {
+		tr.mode = v
+	}
+	.Ok(.())
+}
+
+/// Parses an RTSP `Transport` header (`RTP/AVP/TCP;unicast;interleaved=0-1;ssrc=...` or UDP).
+pub fun ParseTransportHeader(val: String) -> RtspTransport ! RtspError {
+	if HasCrlf(val) || val.Bytes().Len() == 0 {
+		return .Err(NewRtspError(.InvalidHeader, "rtsp: empty or malformed Transport header"))
+	}
+	// Take first transport spec if comma-separated
+	let spec = val.Split(",")[0]
+	let parts = spec.Split(";")
+	if parts.Len() == 0 {
+		return .Err(NewRtspError(.InvalidHeader, "rtsp: empty Transport specification"))
+	}
+	let proto = TrimAsciiSpace(parts[0])
+	var tr = RtspTransport.TcpInterleaved(0u8, 1u8)
+	if proto == "RTP/AVP/TCP" {
+		tr.isTcp = true
+	} else if proto == "RTP/AVP" || proto == "RTP/AVP/UDP" {
+		tr.isTcp = false
+	} else {
+		return .Err(NewRtspError(.InvalidHeader, "rtsp: unsupported Transport protocol"))
+	}
+
+	var i: I64 = 1
+	for i < parts.Len() {
+		let p = TrimAsciiSpace(parts[i])
+		i += 1
+		if p == "unicast" {
+			tr.unicast = true
+			continue
+		}
+		if p == "multicast" {
+			tr.unicast = false
+			continue
+		}
+		let eq = match p.IndexOf("=") {
+			.Some(idx) => idx
+			.None => continue
+		}
+		let pb = p.Bytes()
+		let k = TrimAsciiSpace(String.FromBytes(pb[0..eq]))
+		var v = TrimAsciiSpace(String.FromBytes(pb[eq + 1..pb.Len()]))
+		let vb = v.Bytes()
+		if vb.Len() >= 2 && vb[0] == b'"' && vb[vb.Len() - 1] == b'"' {
+			v = String.FromBytes(vb[1..vb.Len() - 1])
+		}
+		try ApplyTransportParam(var tr, k, v)
+	}
+	.Ok(tr)
+}
+
+pub fun FormatTransportHeader(tr: RtspTransport) -> String ! RtspError {
+	if HasCrlf(tr.mode) {
+		return .Err(NewRtspError(.HeaderInjection, "rtsp: CRLF in Transport mode"))
+	}
+	let out = List[U8].WithCapacity(96)
+	if tr.isTcp {
+		AppendStr(out, "RTP/AVP/TCP;")
+	} else {
+		AppendStr(out, "RTP/AVP/UDP;")
+	}
+	AppendStr(out, if tr.unicast { "unicast" } else { "multicast" })
+	if tr.isTcp {
+		AppendStr(out, ";interleaved=")
+		AppendStr(out, tr.interleavedRtp.ToString())
+		AppendStr(out, "-")
+		AppendStr(out, tr.interleavedRtcp.ToString())
+	} else {
+		if tr.clientRtpPort != 0u16 {
+			AppendStr(out, ";client_port=")
+			AppendStr(out, tr.clientRtpPort.ToString())
+			AppendStr(out, "-")
+			AppendStr(out, tr.clientRtcpPort.ToString())
+		}
+		if tr.serverRtpPort != 0u16 {
+			AppendStr(out, ";server_port=")
+			AppendStr(out, tr.serverRtpPort.ToString())
+			AppendStr(out, "-")
+			AppendStr(out, tr.serverRtcpPort.ToString())
+		}
+	}
+	if tr.hasSsrc {
+		let sb: Array[U8, 4] = Array.Zero()
+		PutU32Be(sb.AsSlice(), 0, tr.ssrc)
+		AppendStr(out, ";ssrc=")
+		AppendStr(out, HexLower(sb.AsSlice()))
+	}
+	if tr.mode.Bytes().Len() > 0 {
+		AppendStr(out, ";mode=\"")
+		AppendStr(out, tr.mode)
+		AppendStr(out, "\"")
+	}
+	.Ok(String.FromBytes(out.AsSlice()))
+}
+
+/// Parsed RTSP TCP `$` interleaved frame (`'$' | channel(1B) | length(2B BE) | payload`).
+pub struct RtspInterleavedFrame {
+	pub channel: U8
+	pub payloadOffset: I64
+	pub payloadLen: I64
+	pub totalLen: I64
+}
+
+pub fun ParseInterleavedFrame(buf: Slice[U8]) -> RtspInterleavedFrame ! RtspError {
+	let n = buf.Len()
+	if !HasBytes(n, 0, 4) {
+		return .Err(NewRtspError(.TruncatedPacket, "rtsp: truncated TCP interleaved header (< 4 bytes)"))
+	}
+	if buf[0] != b'$' {
+		return .Err(NewRtspError(.InvalidHeader, "rtsp: TCP interleaved frame must begin with '$'"))
+	}
+	let ch = buf[1]
+	let pLen = GetU16Be(buf, 2) as I64
+	if pLen > MAX_INTERLEAVED_FRAME {
+		return .Err(NewRtspError(.PayloadTooLarge, "rtsp: TCP interleaved frame exceeds 64 KiB"))
+	}
+	if !HasBytes(n, 4, pLen) {
+		return .Err(NewRtspError(.TruncatedPacket, "rtsp: truncated TCP interleaved payload"))
+	}
+	.Ok(RtspInterleavedFrame{
+		channel: ch
+		payloadOffset: 4
+		payloadLen: pLen
+		totalLen: 4 + pLen
+	})
+}
+
+pub fun WriteInterleavedFrameInto(channel: U8, payload: Slice[U8], dst: Slice[U8]) -> I64 ! RtspError {
+	let pLen = payload.Len()
+	if pLen > MAX_INTERLEAVED_FRAME || pLen > 65535 {
+		return .Err(NewRtspError(.PayloadTooLarge, "rtsp: TCP interleaved payload exceeds 65535 bytes"))
+	}
+	if !HasBytes(dst.Len(), 0, 4) || !HasBytes(dst.Len(), 4, pLen) {
+		return .Err(NewRtspError(.BufferTooSmall, "rtsp: destination buffer too small for interleaved frame"))
+	}
+	dst[0] = b'$'
+	dst[1] = channel
+	PutU16Be(dst, 2, pLen as U16)
+	if pLen > 0 {
+		CopySliceBytesUnrolled(dst[4..4 + pLen], payload)
+	}
+	.Ok(4 + pLen)
+}

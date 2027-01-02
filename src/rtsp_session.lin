@@ -1,0 +1,156 @@
+//! Sans-IO RFC 2326 RTSP 1.0 server session state machine (`Init -> Ready -> Playing/Recording -> Closed`).
+
+/// Lifecycle states of an RFC 2326 RTSP server session.
+pub enum RtspSessionState {
+	Init
+	Ready
+	Playing
+	Recording
+	Closed
+}
+
+def RtspSessionState: Eq {
+	pub fun Eq(self, other: RtspSessionState) -> Bool {
+		match self {
+			.Init => match other {
+				.Init => true
+				_ => false
+			}
+			.Ready => match other {
+				.Ready => true
+				_ => false
+			}
+			.Playing => match other {
+				.Playing => true
+				_ => false
+			}
+			.Recording => match other {
+				.Recording => true
+				_ => false
+			}
+			.Closed => match other {
+				.Closed => true
+				_ => false
+			}
+		}
+	}
+}
+
+/// Sans-IO RTSP 1.0 server session (`Init -> Ready -> Playing/Recording -> Closed`).
+pub struct RtspServerSession {
+	pub state: RtspSessionState
+	pub sessionId: String
+	pub describeSdp: String
+	pub lastTransport: RtspTransport
+	pub hasTransport: Bool
+	pub announcedSdp: String
+}
+
+def RtspServerSession {
+	pub fun New(sessionId: String, describeSdp: String) -> RtspServerSession {
+		RtspServerSession{
+			state: .Init
+			sessionId: sessionId
+			describeSdp: describeSdp
+			lastTransport: RtspTransport.TcpInterleaved(0u8, 1u8)
+			hasTransport: false
+			announcedSdp: ""
+		}
+	}
+
+	/// Handles a parsed `RtspRequest`, advances session state, and returns an `RtspResponse`.
+	pub fun HandleRequest(var self, req: RtspRequest) -> RtspResponse ! RtspError {
+		if self.state == .Closed {
+			return .Err(NewRtspError(.InvalidState, "rtsp: session already closed"))
+		}
+		match req.method {
+			.Options => {
+				var resp = RtspResponse.New(200u16, "OK", req.cseq)
+				try resp.AddHeader(
+					"Public",
+					"OPTIONS, DESCRIBE, ANNOUNCE, SETUP, PLAY, PAUSE, RECORD, TEARDOWN, GET_PARAMETER",
+				)
+				.Ok(resp)
+			}
+			.Describe => {
+				var resp = RtspResponse.New(200u16, "OK", req.cseq)
+				try resp.AddHeader("Content-Type", "application/sdp")
+				AppendStr(resp.body, self.describeSdp)
+				.Ok(resp)
+			}
+			.Announce => {
+				let sdpText = String.FromBytes(req.body.AsSlice())
+				_ = try ParseSdp(sdpText)
+				self.announcedSdp = sdpText
+				.Ok(RtspResponse.New(200u16, "OK", req.cseq))
+			}
+			.Setup => {
+				let tr = try ParseTransportHeader(req.transport)
+				self.lastTransport = tr
+				self.hasTransport = true
+				if self.state == .Init {
+					self.state = .Ready
+				}
+				var resp = RtspResponse.New(200u16, "OK", req.cseq)
+				resp.session = self.sessionId
+				try resp.AddHeader("Transport", try FormatTransportHeader(tr))
+				.Ok(resp)
+			}
+			.Play => {
+				if self.state != .Ready && self.state != .Playing {
+					return .Err(NewRtspError(.InvalidState, "rtsp: PLAY requires Ready or Playing state"))
+				}
+				if req.session != self.sessionId {
+					return .Err(NewRtspError(.InvalidHeader, "rtsp: Session ID mismatch on PLAY"))
+				}
+				self.state = .Playing
+				var resp = RtspResponse.New(200u16, "OK", req.cseq)
+				resp.session = self.sessionId
+				if req.range.Bytes().Len() > 0 {
+					try resp.AddHeader("Range", req.range)
+				}
+				.Ok(resp)
+			}
+			.Pause => {
+				if self.state != .Playing && self.state != .Recording {
+					return .Err(NewRtspError(.InvalidState, "rtsp: PAUSE requires Playing or Recording state"))
+				}
+				if req.session != self.sessionId {
+					return .Err(NewRtspError(.InvalidHeader, "rtsp: Session ID mismatch on PAUSE"))
+				}
+				self.state = .Ready
+				var resp = RtspResponse.New(200u16, "OK", req.cseq)
+				resp.session = self.sessionId
+				.Ok(resp)
+			}
+			.Record => {
+				if self.state != .Ready {
+					return .Err(NewRtspError(.InvalidState, "rtsp: RECORD requires Ready state"))
+				}
+				if req.session != self.sessionId {
+					return .Err(NewRtspError(.InvalidHeader, "rtsp: Session ID mismatch on RECORD"))
+				}
+				self.state = .Recording
+				var resp = RtspResponse.New(200u16, "OK", req.cseq)
+				resp.session = self.sessionId
+				.Ok(resp)
+			}
+			.GetParameter => {
+				var resp = RtspResponse.New(200u16, "OK", req.cseq)
+				if self.state != .Init {
+					resp.session = self.sessionId
+				}
+				.Ok(resp)
+			}
+			.Teardown => {
+				if self.state != .Init && req.session != self.sessionId {
+					return .Err(NewRtspError(.InvalidHeader, "rtsp: Session ID mismatch on TEARDOWN"))
+				}
+				self.state = .Closed
+				var resp = RtspResponse.New(200u16, "OK", req.cseq)
+				resp.session = self.sessionId
+				.Ok(resp)
+			}
+		}
+	}
+}

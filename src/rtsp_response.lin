@@ -1,0 +1,246 @@
+//! RFC 2326 RTSP 1.0 response message parser and serializer.
+
+/// Parsed RTSP 1.0 response message.
+pub struct RtspResponse {
+	pub version: String
+	pub statusCode: U16
+	pub reason: String
+	pub cseq: U32
+	pub session: String
+	pub headers: List[RtspHeader]
+	pub body: List[U8]
+	pub consumedBytes: I64
+}
+
+def RtspResponse {
+	pub fun New(statusCode: U16, reason: String, cseq: U32) -> RtspResponse {
+		RtspResponse{
+			version: "RTSP/1.0"
+			statusCode: statusCode
+			reason: reason
+			cseq: cseq
+			session: ""
+			headers: List[RtspHeader].New()
+			body: List[U8].New()
+			consumedBytes: 0
+		}
+	}
+
+	pub fun AddHeader(var self, name: String, value: String) -> Unit ! RtspError {
+		if HasCrlf(name) || HasCrlf(value) {
+			return .Err(NewRtspError(.HeaderInjection, "rtsp: CRLF injection in RTSP header"))
+		}
+		self.headers.Push(RtspHeader{ name: name; value: value })
+		.Ok(.())
+	}
+
+	pub fun GetHeader(self, name: String) -> ?String {
+		var i: I64 = 0
+		for i < self.headers.Len() {
+			if EqAsciiIgnoreCase(self.headers[i].name, name) {
+				return .Some(self.headers[i].value)
+			}
+			i += 1
+		}
+		.None
+	}
+}
+
+/// Parses an RTSP 1.0 response message.
+pub fun ParseRtspResponse(buf: Slice[U8]) -> RtspResponse ! RtspError {
+	let n = buf.Len()
+	if n == 0 {
+		return .Err(NewRtspError(.TruncatedPacket, "rtsp: empty RTSP response buffer"))
+	}
+	let hdrEnd = FindHeaderEnd(buf, MAX_RTSP_HEADER_BYTES)
+	if hdrEnd < 0 {
+		if n >= MAX_RTSP_HEADER_BYTES {
+			return .Err(NewRtspError(.PayloadTooLarge, "rtsp: RTSP response header exceeds 16 KiB"))
+		}
+		return .Err(NewRtspError(.TruncatedPacket, "rtsp: incomplete RTSP response headers"))
+	}
+
+	var lineEnd: I64 = 0
+	for lineEnd < hdrEnd && buf[lineEnd] != 0x0Du8 {
+		if buf[lineEnd] == 0x0Au8 || buf[lineEnd] == 0x00u8 {
+			return .Err(NewRtspError(.HeaderInjection, "rtsp: bare LF or NUL in status line"))
+		}
+		lineEnd += 1
+	}
+	if lineEnd + 1 >= hdrEnd + 2 || buf[lineEnd + 1] != 0x0Au8 {
+		return .Err(NewRtspError(.HeaderInjection, "rtsp: bare CR in status line"))
+	}
+	// Single copy of the entire response header block; all slices are zero-copy.
+	var sp1: I64 = -1
+	var k: I64 = 0
+	for k < lineEnd {
+		if buf[k] == b' ' {
+			sp1 = k
+			break
+		}
+		k += 1
+	}
+	if sp1 < 0 {
+		return .Err(NewRtspError(.InvalidHeader, "rtsp: malformed RTSP status line"))
+	}
+	if !EqSliceBytes(buf[0..sp1], b"RTSP/1.0") {
+		return .Err(NewRtspError(.InvalidVersion, "rtsp: unsupported RTSP response version"))
+	}
+	var sp2: I64 = -1
+	k = sp1 + 1
+	for k < lineEnd {
+		if buf[k] == b' ' {
+			sp2 = k
+			break
+		}
+		k += 1
+	}
+	if sp2 < 0 {
+		return .Err(NewRtspError(.InvalidHeader, "rtsp: missing RTSP reason phrase"))
+	}
+	let statusCode = match ParseU64DecimalBytes(buf[sp1 + 1..sp2]) {
+		.Some(v) => if v >= 100u64 && v <= 599u64 {
+			v as U16
+		} else {
+			return .Err(NewRtspError(.InvalidHeader, "rtsp: RTSP status code out of range"))
+		}
+		.None => return .Err(NewRtspError(.InvalidHeader, "rtsp: invalid RTSP status code"))
+	}
+
+	let hdrText = String.FromBytes(buf[0..hdrEnd])
+	let reason = hdrText[sp2 + 1..lineEnd]
+	var resp = RtspResponse.New(statusCode, reason, 0u32)
+	var contentLen: I64 = 0
+	var hasContentLen = false
+	var off = lineEnd + 2
+	for off < hdrEnd {
+		var end = off
+		var colon: I64 = -1
+		for end < hdrEnd && buf[end] != 0x0Du8 {
+			let c = buf[end]
+			if c == 0x0Au8 || c == 0x00u8 {
+				return .Err(NewRtspError(.HeaderInjection, "rtsp: bare LF or NUL in RTSP response header"))
+			}
+			if colon < 0 && c == b':' {
+				colon = end
+			}
+			end += 1
+		}
+		if end + 1 >= hdrEnd + 2 || buf[end + 1] != 0x0Au8 {
+			return .Err(NewRtspError(.HeaderInjection, "rtsp: bare CR in RTSP response header"))
+		}
+		if resp.headers.Len() >= MAX_RTSP_HEADERS {
+			return .Err(NewRtspError(.PayloadTooLarge, "rtsp: too many RTSP response headers"))
+		}
+		if colon <= off {
+			return .Err(NewRtspError(.InvalidHeader, "rtsp: malformed RTSP response header"))
+		}
+		var ns = off
+		var ne = colon
+		for ns < ne && (buf[ns] == b' ' || buf[ns] == b'\t') {
+			ns += 1
+		}
+		for ne > ns && (buf[ne - 1] == b' ' || buf[ne - 1] == b'\t') {
+			ne -= 1
+		}
+		var vs = colon + 1
+		var ve = end
+		for vs < ve && (buf[vs] == b' ' || buf[vs] == b'\t') {
+			vs += 1
+		}
+		for ve > vs && (buf[ve - 1] == b' ' || buf[ve - 1] == b'\t') {
+			ve -= 1
+		}
+		let nameSlice = buf[ns..ne]
+		let valSlice = buf[vs..ve]
+		let name = hdrText[ns..ne]
+		let value = hdrText[vs..ve]
+		resp.headers.Push(RtspHeader{ name: name; value: value })
+		let nameLen = ne - ns
+		if nameLen == 4 && EqSliceBytesLower(nameSlice, b"cseq") {
+			match ParseU64DecimalBytes(valSlice) {
+				.Some(v) => if v <= 4294967295u64 {
+					resp.cseq = v as U32
+				} else {
+					return .Err(NewRtspError(.InvalidHeader, "rtsp: response CSeq overflow"))
+				}
+				.None => return .Err(NewRtspError(.InvalidHeader, "rtsp: invalid response CSeq"))
+			}
+		} else if nameLen == 7 && EqSliceBytesLower(nameSlice, b"session") {
+			var se = vs
+			for se < ve && buf[se] != b';' {
+				se += 1
+			}
+			for se > vs && (buf[se - 1] == b' ' || buf[se - 1] == b'\t') {
+				se -= 1
+			}
+			resp.session = if se == ve { value } else { hdrText[vs..se] }
+		} else if nameLen == 14 && EqSliceBytesLower(nameSlice, b"content-length") {
+			if hasContentLen {
+				return .Err(NewRtspError(.HeaderInjection, "rtsp: duplicate response Content-Length header"))
+			}
+			match ParseU64DecimalBytes(valSlice) {
+				.Some(v) => if v <= MAX_SDP_BYTES as U64 {
+					contentLen = v as I64
+					hasContentLen = true
+				} else {
+					return .Err(NewRtspError(.PayloadTooLarge, "rtsp: response Content-Length exceeds limit"))
+				}
+				.None => return .Err(NewRtspError(.InvalidHeader, "rtsp: invalid response Content-Length"))
+			}
+		}
+		off = end + 2
+	}
+
+	let bodyOff = hdrEnd + 4
+	if !HasBytes(n, bodyOff, contentLen) {
+		return .Err(NewRtspError(.TruncatedPacket, "rtsp: truncated RTSP response body"))
+	}
+	if contentLen > 0 {
+		AppendSlice(resp.body, buf[bodyOff..bodyOff + contentLen])
+	}
+	resp.consumedBytes = bodyOff + contentLen
+	.Ok(resp)
+}
+
+/// Serializes an `RtspResponse` into wire text, rejecting CRLF injection.
+pub fun FormatRtspResponse(resp: RtspResponse) -> String ! RtspError {
+	if HasCrlf(resp.reason) || HasCrlf(resp.session) {
+		return .Err(NewRtspError(.HeaderInjection, "rtsp: CRLF injection in response"))
+	}
+	let out = List[U8].WithCapacity(256)
+	AppendStr(out, "RTSP/1.0 ")
+	AppendStr(out, resp.statusCode.ToString())
+	AppendStr(out, " ")
+	AppendStr(out, resp.reason)
+	AppendStr(out, "\r\nCSeq: ")
+	AppendStr(out, resp.cseq.ToString())
+	AppendStr(out, "\r\n")
+	if resp.session.Bytes().Len() > 0 {
+		AppendStr(out, "Session: ")
+		AppendStr(out, resp.session)
+		AppendStr(out, "\r\n")
+	}
+	var i: I64 = 0
+	for i < resp.headers.Len() {
+		let h = resp.headers[i]
+		if HasCrlf(h.name) || HasCrlf(h.value) {
+			return .Err(NewRtspError(.HeaderInjection, "rtsp: CRLF injection in response header"))
+		}
+		AppendStr(out, h.name)
+		AppendStr(out, ": ")
+		AppendStr(out, h.value)
+		AppendStr(out, "\r\n")
+		i += 1
+	}
+	if resp.body.Len() > 0 {
+		AppendStr(out, "Content-Length: ")
+		AppendStr(out, resp.body.Len().ToString())
+		AppendStr(out, "\r\n")
+	}
+	AppendStr(out, "\r\n")
+	if resp.body.Len() > 0 {
+		AppendSlice(out, resp.body.AsSlice())
+	}
+	.Ok(String.FromBytes(out.AsSlice()))
+}

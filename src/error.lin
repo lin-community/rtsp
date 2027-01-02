@@ -385,6 +385,28 @@ fun ParseU64Decimal(s: String) -> ?U64 {
 	ParseU64DecimalBytes(s.Bytes())
 }
 
+/// Case-insensitive ASCII comparison between a raw byte slice and an already-lowercase byte slice (zero allocs).
+@Inline
+@NoGC
+fun EqSliceBytesLower(ab: Slice[U8], lowerBb: Slice[U8]) -> Bool {
+	let n = ab.Len()
+	if n != lowerBb.Len() {
+		return false
+	}
+	var i: I64 = 0
+	for i < n {
+		var ca = ab[i]
+		if ca >= b'A' && ca <= b'Z' {
+			ca = ca + 32u8
+		}
+		if ca != lowerBb[i] {
+			return false
+		}
+		i += 1
+	}
+	true
+}
+
 /// Case-insensitive ASCII comparison between a raw byte slice and a constant string (zero allocs).
 @Inline
 @NoGC

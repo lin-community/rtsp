@@ -1,0 +1,325 @@
+//! Bounded AMF0 codec (`MAX_AMF_DEPTH = 16`) and HTTP-FLV header/tag muxer & parser.
+
+/// Hard maximum AMF0 nesting depth against deeply nested stack/DoS payloads.
+pub const MAX_AMF_DEPTH: I64 = 16
+
+/// Hard maximum AMF0 object/ECMA-array properties and strict-array elements.
+pub const MAX_AMF_ITEMS: I64 = 4096
+
+/// FLV container header length (`FLV\x01` + flags + dataOffset=9 + prevTagSize0=0).
+pub const FLV_HEADER_LEN: I64 = 13
+
+/// FLV tag types.
+pub const FLV_TAG_AUDIO: U8 = 8u8
+pub const FLV_TAG_VIDEO: U8 = 9u8
+pub const FLV_TAG_SCRIPT: U8 = 18u8
+
+// --- Bounded AMF0 Codec (`MAX_AMF_DEPTH = 16`) ---
+
+/// Key/value property in an AMF0 Object or ECMA Array.
+pub struct Amf0Prop {
+	pub key: String
+	pub value: Amf0Value
+}
+
+/// AMF0 value representation (Number, Boolean, String, Object, Null, ECMAArray, StrictArray).
+pub enum Amf0Value {
+	Number(F64)
+	Boolean(Bool)
+	StringVal(String)
+	Object(List[Amf0Prop])
+	Null
+	EcmaArray(List[Amf0Prop])
+	StrictArray(List[Amf0Value])
+}
+
+/// Result of decoding one AMF0 value, returning the value and next byte offset.
+pub struct Amf0DecodeResult {
+	pub value: Amf0Value
+	pub nextOffset: I64
+}
+
+pub fun EncodeAmf0(val: Amf0Value, out: List[U8]) -> Unit ! RtspError {
+	EncodeAmf0Depth(val, out, 0)
+}
+
+fun EncodeAmf0Props(props: List[Amf0Prop], out: List[U8], depth: I64) -> Unit ! RtspError {
+	var i: I64 = 0
+	for i < props.Len() {
+		let kb = props[i].key.Bytes()
+		if kb.Len() > 65535 {
+			return .Err(NewRtspError(.PayloadTooLarge, "rtsp: AMF0 property key exceeds 65535 bytes"))
+		}
+		AppendU16Be(out, kb.Len() as U16)
+		AppendSlice(out, kb)
+		try EncodeAmf0Depth(props[i].value, out, depth + 1)
+		i += 1
+	}
+	out.Push(0x00u8)
+	out.Push(0x00u8)
+	out.Push(0x09u8)
+	.Ok(.())
+}
+
+fun EncodeAmf0Depth(val: Amf0Value, out: List[U8], depth: I64) -> Unit ! RtspError {
+	if depth > MAX_AMF_DEPTH {
+		return .Err(NewRtspError(.DepthExceeded, "rtsp: AMF0 encode nesting depth exceeds 16"))
+	}
+	match val {
+		.Number(f) => {
+			out.Push(0x00u8)
+			AppendU64Be(out, f.ToBits())
+		}
+		.Boolean(b) => {
+			out.Push(0x01u8)
+			out.Push(if b { 1u8 } else { 0u8 })
+		}
+		.StringVal(s) => {
+			let sb = s.Bytes()
+			if sb.Len() > 65535 {
+				return .Err(NewRtspError(.PayloadTooLarge, "rtsp: AMF0 string exceeds 65535 bytes"))
+			}
+			out.Push(0x02u8)
+			AppendU16Be(out, sb.Len() as U16)
+			AppendSlice(out, sb)
+		}
+		.Object(props) => {
+			if props.Len() > MAX_AMF_ITEMS {
+				return .Err(NewRtspError(.PayloadTooLarge, "rtsp: AMF0 object exceeds max property count"))
+			}
+			out.Push(0x03u8)
+			try EncodeAmf0Props(props, out, depth)
+		}
+		.Null => {
+			out.Push(0x05u8)
+		}
+		.EcmaArray(props) => {
+			if props.Len() > MAX_AMF_ITEMS {
+				return .Err(NewRtspError(.PayloadTooLarge, "rtsp: AMF0 ECMA array exceeds max item count"))
+			}
+			out.Push(0x08u8)
+			AppendU32Be(out, props.Len() as U32)
+			try EncodeAmf0Props(props, out, depth)
+		}
+		.StrictArray(items) => {
+			if items.Len() > MAX_AMF_ITEMS {
+				return .Err(NewRtspError(.PayloadTooLarge, "rtsp: AMF0 strict array exceeds max item count"))
+			}
+			out.Push(0x0Au8)
+			AppendU32Be(out, items.Len() as U32)
+			var i: I64 = 0
+			for i < items.Len() {
+				try EncodeAmf0Depth(items[i], out, depth + 1)
+				i += 1
+			}
+		}
+	}
+	.Ok(.())
+}
+
+/// Decodes one AMF0 value starting at `off`, enforcing `MAX_AMF_DEPTH = 16`.
+pub fun DecodeAmf0(buf: Slice[U8], off: I64) -> Amf0DecodeResult ! RtspError {
+	DecodeAmf0Depth(buf, off, 0)
+}
+
+fun DecodeAmf0ObjectOrEcma(buf: Slice[U8], off: I64, depth: I64, isEcma: Bool) -> Amf0DecodeResult ! RtspError {
+	let n = buf.Len()
+	var cur = off
+	if isEcma {
+		if !HasBytes(n, cur, 4) {
+			return .Err(NewRtspError(.TruncatedPacket, "rtsp: truncated AMF0 ECMA array count"))
+		}
+		cur += 4
+	}
+	let props = List[Amf0Prop].New()
+	var count: I64 = 0
+	for true {
+		if !HasBytes(n, cur, 3) {
+			return .Err(NewRtspError(.TruncatedPacket, "rtsp: unterminated AMF0 object"))
+		}
+		let kLen = GetU16Be(buf, cur) as I64
+		if kLen == 0 && buf[cur + 2] == 0x09u8 {
+			cur += 3
+			break
+		}
+		if count >= MAX_AMF_ITEMS {
+			return .Err(NewRtspError(.PayloadTooLarge, "rtsp: AMF0 object property count exceeds limit"))
+		}
+		cur += 2
+		if !HasBytes(n, cur, kLen) {
+			return .Err(NewRtspError(.TruncatedPacket, "rtsp: truncated AMF0 object key"))
+		}
+		let key = String.FromBytes(buf[cur..cur + kLen])
+		cur += kLen
+		let valRes = try DecodeAmf0Depth(buf, cur, depth + 1)
+		props.Push(Amf0Prop{ key: key; value: valRes.value })
+		cur = valRes.nextOffset
+		count += 1
+	}
+	let outVal: Amf0Value = if isEcma {
+		.EcmaArray(props)
+	} else {
+		.Object(props)
+	}
+	.Ok(Amf0DecodeResult{ value: outVal; nextOffset: cur })
+}
+
+fun DecodeAmf0Depth(buf: Slice[U8], off: I64, depth: I64) -> Amf0DecodeResult ! RtspError {
+	if depth > MAX_AMF_DEPTH {
+		return .Err(NewRtspError(.DepthExceeded, "rtsp: AMF0 nesting depth exceeds MAX_AMF_DEPTH (16)"))
+	}
+	let n = buf.Len()
+	if !HasBytes(n, off, 1) {
+		return .Err(NewRtspError(.TruncatedPacket, "rtsp: truncated AMF0 marker"))
+	}
+	let marker = buf[off]
+	var cur = off + 1
+
+	if marker == 0x00u8 {
+		if !HasBytes(n, cur, 8) {
+			return .Err(NewRtspError(.TruncatedPacket, "rtsp: truncated AMF0 Number"))
+		}
+		let bits = GetU64Be(buf, cur)
+		return .Ok(Amf0DecodeResult{ value: .Number(F64.FromBits(bits)); nextOffset: cur + 8 })
+	}
+	if marker == 0x01u8 {
+		if !HasBytes(n, cur, 1) {
+			return .Err(NewRtspError(.TruncatedPacket, "rtsp: truncated AMF0 Boolean"))
+		}
+		return .Ok(Amf0DecodeResult{ value: .Boolean(buf[cur] != 0u8); nextOffset: cur + 1 })
+	}
+	if marker == 0x02u8 {
+		if !HasBytes(n, cur, 2) {
+			return .Err(NewRtspError(.TruncatedPacket, "rtsp: truncated AMF0 String length"))
+		}
+		let sLen = GetU16Be(buf, cur) as I64
+		cur += 2
+		if !HasBytes(n, cur, sLen) {
+			return .Err(NewRtspError(.TruncatedPacket, "rtsp: truncated AMF0 String data"))
+		}
+		return .Ok(Amf0DecodeResult{
+			value: .StringVal(String.FromBytes(buf[cur..cur + sLen]))
+			nextOffset: cur + sLen
+		})
+	}
+	if marker == 0x05u8 || marker == 0x06u8 {
+		return .Ok(Amf0DecodeResult{ value: .Null; nextOffset: cur })
+	}
+	if marker == 0x03u8 || marker == 0x08u8 {
+		return DecodeAmf0ObjectOrEcma(buf, cur, depth, marker == 0x08u8)
+	}
+	if marker == 0x0Au8 {
+		if !HasBytes(n, cur, 4) {
+			return .Err(NewRtspError(.TruncatedPacket, "rtsp: truncated AMF0 strict array length"))
+		}
+		let arrLen = GetU32Be(buf, cur) as I64
+		cur += 4
+		if arrLen > MAX_AMF_ITEMS {
+			return .Err(NewRtspError(.PayloadTooLarge, "rtsp: AMF0 strict array exceeds max item count"))
+		}
+		let items = List[Amf0Value].WithCapacity(arrLen)
+		var i: I64 = 0
+		for i < arrLen {
+			let elem = try DecodeAmf0Depth(buf, cur, depth + 1)
+			items.Push(elem.value)
+			cur = elem.nextOffset
+			i += 1
+		}
+		return .Ok(Amf0DecodeResult{ value: .StrictArray(items); nextOffset: cur })
+	}
+	.Err(NewRtspError(.InvalidAmf, "rtsp: unsupported AMF0 type marker"))
+}
+
+// --- HTTP-FLV Muxer & Parser ---
+
+/// Writes a standard 13-byte FLV file header (`FLV\x01`, flags, offset=9, PreviousTagSize0=0) into `dst`.
+pub fun WriteFlvHeaderInto(hasVideo: Bool, hasAudio: Bool, dst: Slice[U8]) -> I64 ! RtspError {
+	if !HasBytes(dst.Len(), 0, FLV_HEADER_LEN) {
+		return .Err(NewRtspError(.BufferTooSmall, "rtsp: destination buffer too small for FLV header"))
+	}
+	var flags: U8 = 0u8
+	if hasVideo {
+		flags = flags | 0x01u8
+	}
+	if hasAudio {
+		flags = flags | 0x04u8
+	}
+	dst[0] = b'F'
+	dst[1] = b'L'
+	dst[2] = b'V'
+	dst[3] = 0x01u8
+	dst[4] = flags
+	PutU32Be(dst, 5, 9u32)
+	PutU32Be(dst, 9, 0u32)
+	.Ok(FLV_HEADER_LEN)
+}
+
+/// Writes one FLV tag (`11B tag header + payload + 4B PreviousTagSize`) into `dst` with zero allocations.
+pub fun WriteFlvTagInto(tagType: U8, timestampMs: U32, payload: Slice[U8], dst: Slice[U8]) -> I64 ! RtspError {
+	if tagType != FLV_TAG_AUDIO && tagType != FLV_TAG_VIDEO && tagType != FLV_TAG_SCRIPT {
+		return .Err(NewRtspError(.InvalidFlv, "rtsp: invalid FLV tag type"))
+	}
+	let pLen = payload.Len()
+	if pLen > 0x00FFFFFF {
+		return .Err(NewRtspError(.PayloadTooLarge, "rtsp: FLV tag payload exceeds 24-bit size limit"))
+	}
+	let tagSize = 11 + pLen
+	let totalLen = tagSize + 4
+	if !HasBytes(dst.Len(), 0, totalLen) {
+		return .Err(NewRtspError(.BufferTooSmall, "rtsp: destination buffer too small for FLV tag"))
+	}
+	dst[0] = tagType
+	PutU24Be(dst, 1, pLen as U32)
+	PutU24Be(dst, 4, timestampMs & 0x00FFFFFFu32)
+	dst[7] = ((timestampMs >> 24u32) & 0xFFu32) as U8
+	dst[8] = 0u8
+	dst[9] = 0u8
+	dst[10] = 0u8
+	if pLen > 0 {
+		CopySliceBytesUnrolled(dst[11..11 + pLen], payload)
+	}
+	PutU32Be(dst, tagSize, tagSize as U32)
+	.Ok(totalLen)
+}
+
+/// Parsed FLV tag view with bounded payload offsets.
+pub struct FlvTag {
+	pub tagType: U8
+	pub timestampMs: U32
+	pub payloadOffset: I64
+	pub payloadLen: I64
+	pub previousTagSize: U32
+	pub totalLen: I64
+}
+
+/// Parses and validates an FLV tag (including matching trailing 4-byte `PreviousTagSize`).
+pub fun ParseFlvTag(buf: Slice[U8]) -> FlvTag ! RtspError {
+	let n = buf.Len()
+	if !HasBytes(n, 0, 15) {
+		return .Err(NewRtspError(.TruncatedPacket, "rtsp: truncated FLV tag (< 15 bytes)"))
+	}
+	let tagType = buf[0] & 0x1Fu8
+	if tagType != FLV_TAG_AUDIO && tagType != FLV_TAG_VIDEO && tagType != FLV_TAG_SCRIPT {
+		return .Err(NewRtspError(.InvalidFlv, "rtsp: unsupported FLV tag type"))
+	}
+	let dataSize = GetU24Be(buf, 1) as I64
+	let tsLow = GetU24Be(buf, 4)
+	let tsExt = (buf[7] as U32) << 24u32
+	let ts = tsLow | tsExt
+	let tagSize = 11 + dataSize
+	if !HasBytes(n, 0, tagSize) || !HasBytes(n, tagSize, 4) {
+		return .Err(NewRtspError(.TruncatedPacket, "rtsp: FLV tag truncated before PreviousTagSize"))
+	}
+	let prevSize = GetU32Be(buf, tagSize)
+	if prevSize as I64 != tagSize {
+		return .Err(NewRtspError(.InvalidFlv, "rtsp: FLV PreviousTagSize mismatch"))
+	}
+	.Ok(FlvTag{
+		tagType: tagType
+		timestampMs: ts
+		payloadOffset: 11
+		payloadLen: dataSize
+		previousTagSize: prevSize
+		totalLen: tagSize + 4
+	})
+}

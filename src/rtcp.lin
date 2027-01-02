@@ -1,0 +1,370 @@
+//! RFC 3550 / RFC 4585 RTCP packet codecs (SR, RR, SDES, BYE, NACK, PLI).
+
+/// RTCP packet types (RFC 3550 / RFC 4585).
+pub const RTCP_PT_SR: U8 = 200u8
+pub const RTCP_PT_RR: U8 = 201u8
+pub const RTCP_PT_SDES: U8 = 202u8
+pub const RTCP_PT_BYE: U8 = 203u8
+pub const RTCP_PT_RTPFB: U8 = 205u8
+pub const RTCP_PT_PSFB: U8 = 206u8
+
+/// RTCP feedback format numbers.
+pub const RTCP_FMT_NACK: U8 = 1u8
+pub const RTCP_FMT_PLI: U8 = 1u8
+
+/// Common 4-byte RTCP packet header.
+pub struct RtcpHeader {
+	pub version: U8
+	pub padding: Bool
+	pub countOrFmt: U8
+	pub packetType: U8
+	pub lengthWords: U16
+	pub totalLen: I64
+}
+
+/// Parses and validates a 4-byte RTCP common header.
+pub fun ParseRtcpHeader(buf: Slice[U8]) -> RtcpHeader ! RtspError {
+	let n = buf.Len()
+	if !HasBytes(n, 0, 4) {
+		return .Err(NewRtspError(.TruncatedPacket, "rtsp: truncated RTCP header (< 4 bytes)"))
+	}
+	let b0 = buf[0]
+	let ver = (b0 >> 6u8) & 0x03u8
+	if ver != RTP_VERSION {
+		return .Err(NewRtspError(.InvalidVersion, "rtsp: RTCP version != 2"))
+	}
+	let pad = ((b0 >> 5u8) & 0x01u8) != 0u8
+	let countOrFmt = b0 & 0x1Fu8
+	let pt = buf[1]
+	let lenWords = GetU16Be(buf, 2)
+	let totalLen = (lenWords as I64 + 1) * 4
+	if !HasBytes(n, 0, totalLen) {
+		return .Err(NewRtspError(.TruncatedPacket, "rtsp: RTCP packet truncated before declared length"))
+	}
+	.Ok(RtcpHeader{
+		version: ver
+		padding: pad
+		countOrFmt: countOrFmt
+		packetType: pt
+		lengthWords: lenWords
+		totalLen: totalLen
+	})
+}
+
+/// RTCP Sender Report (PT=200).
+pub struct RtcpSr {
+	pub ssrc: U32
+	pub ntpSec: U32
+	pub ntpFrac: U32
+	pub rtpTimestamp: U32
+	pub packetCount: U32
+	pub octetCount: U32
+}
+
+pub fun ParseRtcpSr(buf: Slice[U8]) -> RtcpSr ! RtspError {
+	let hdr = try ParseRtcpHeader(buf)
+	if hdr.packetType != RTCP_PT_SR {
+		return .Err(NewRtspError(.InvalidHeader, "rtsp: expected RTCP SR (200)"))
+	}
+	if !HasBytes(hdr.totalLen, 0, 28) {
+		return .Err(NewRtspError(.TruncatedPacket, "rtsp: truncated RTCP SR (< 28 bytes)"))
+	}
+	.Ok(RtcpSr{
+		ssrc: GetU32Be(buf, 4)
+		ntpSec: GetU32Be(buf, 8)
+		ntpFrac: GetU32Be(buf, 12)
+		rtpTimestamp: GetU32Be(buf, 16)
+		packetCount: GetU32Be(buf, 20)
+		octetCount: GetU32Be(buf, 24)
+	})
+}
+
+pub fun BuildRtcpSr(sr: RtcpSr) -> List[U8] {
+	let out = List[U8].WithCapacity(28)
+	out.Push(0x80u8)
+	out.Push(RTCP_PT_SR)
+	AppendU16Be(out, 6u16) // (6+1)*4 = 28 bytes
+	AppendU32Be(out, sr.ssrc)
+	AppendU32Be(out, sr.ntpSec)
+	AppendU32Be(out, sr.ntpFrac)
+	AppendU32Be(out, sr.rtpTimestamp)
+	AppendU32Be(out, sr.packetCount)
+	AppendU32Be(out, sr.octetCount)
+	out
+}
+
+/// RTCP Receiver Report block (24 bytes).
+pub struct RtcpReportBlock {
+	pub ssrc: U32
+	pub fractionLost: U8
+	pub cumulativeLost: I32
+	pub highestSeq: U32
+	pub jitter: U32
+	pub lsr: U32
+	pub dlsr: U32
+}
+
+/// RTCP Receiver Report (PT=201).
+pub struct RtcpRr {
+	pub senderSsrc: U32
+	pub blocks: List[RtcpReportBlock]
+}
+
+pub fun ParseRtcpRr(buf: Slice[U8]) -> RtcpRr ! RtspError {
+	let hdr = try ParseRtcpHeader(buf)
+	if hdr.packetType != RTCP_PT_RR {
+		return .Err(NewRtspError(.InvalidHeader, "rtsp: expected RTCP RR (201)"))
+	}
+	let rc = hdr.countOrFmt as I64
+	if !HasBytes(hdr.totalLen, 0, 8) || !HasBytes(hdr.totalLen, 8, rc * 24) {
+		return .Err(NewRtspError(.TruncatedPacket, "rtsp: truncated RTCP RR report blocks"))
+	}
+	let senderSsrc = GetU32Be(buf, 4)
+	let blocks = List[RtcpReportBlock].WithCapacity(rc)
+	var i: I64 = 0
+	for i < rc {
+		let off = 8 + i * 24
+		let lostWord = GetU32Be(buf, off + 4)
+		let frac = ((lostWord >> 24u32) & 0xFFu32) as U8
+		let cum24 = lostWord & 0x00FFFFFFu32
+		// Sign-extend 24-bit signed cumulative packet loss
+		let cumSigned = if (cum24 & 0x00800000u32) != 0u32 {
+			(cum24 | 0xFF000000u32) as I32
+		} else {
+			cum24 as I32
+		}
+		blocks.Push(RtcpReportBlock{
+			ssrc: GetU32Be(buf, off)
+			fractionLost: frac
+			cumulativeLost: cumSigned
+			highestSeq: GetU32Be(buf, off + 8)
+			jitter: GetU32Be(buf, off + 12)
+			lsr: GetU32Be(buf, off + 16)
+			dlsr: GetU32Be(buf, off + 20)
+		})
+		i += 1
+	}
+	.Ok(RtcpRr{ senderSsrc: senderSsrc; blocks: blocks })
+}
+
+pub fun BuildRtcpRr(rr: RtcpRr) -> List[U8] ! RtspError {
+	let rc = rr.blocks.Len()
+	if rc > 31 {
+		return .Err(NewRtspError(.InvalidHeader, "rtsp: RTCP RR block count > 31"))
+	}
+	let totalLen = 8 + rc * 24
+	let lenWords = (totalLen / 4 - 1) as U16
+	let out = List[U8].WithCapacity(totalLen)
+	out.Push(0x80u8 | (rc as U8))
+	out.Push(RTCP_PT_RR)
+	AppendU16Be(out, lenWords)
+	AppendU32Be(out, rr.senderSsrc)
+	var i: I64 = 0
+	for i < rc {
+		let b = rr.blocks[i]
+		AppendU32Be(out, b.ssrc)
+		let cum24 = (b.cumulativeLost as U32) & 0x00FFFFFFu32
+		AppendU32Be(out, ((b.fractionLost as U32) << 24u32) | cum24)
+		AppendU32Be(out, b.highestSeq)
+		AppendU32Be(out, b.jitter)
+		AppendU32Be(out, b.lsr)
+		AppendU32Be(out, b.dlsr)
+		i += 1
+	}
+	.Ok(out)
+}
+
+/// RTCP SDES CNAME chunk (PT=202).
+pub struct RtcpSdes {
+	pub ssrc: U32
+	pub cname: String
+}
+
+pub fun BuildRtcpSdes(sdes: RtcpSdes) -> List[U8] ! RtspError {
+	let cb = sdes.cname.Bytes()
+	if cb.Len() > 255 {
+		return .Err(NewRtspError(.PayloadTooLarge, "rtsp: SDES CNAME exceeds 255 bytes"))
+	}
+	// 4B header + 4B ssrc + 1B type(1) + 1B len + cb.Len() + 1B end(0), padded to 4B
+	let rawChunk = 4 + 2 + cb.Len() + 1
+	let pad = 4 - (rawChunk & 3) & 3
+	let totalLen = 4 + rawChunk + pad
+	let out = List[U8].WithCapacity(totalLen)
+	out.Push(0x81u8) // V=2, SC=1
+	out.Push(RTCP_PT_SDES)
+	AppendU16Be(out, (totalLen / 4 - 1) as U16)
+	AppendU32Be(out, sdes.ssrc)
+	out.Push(1u8) // CNAME item
+	out.Push(cb.Len() as U8)
+	AppendSlice(out, cb)
+	out.Push(0u8) // END item
+	var k: I64 = 0
+	for k < pad {
+		out.Push(0u8)
+		k += 1
+	}
+	.Ok(out)
+}
+
+pub fun ParseRtcpSdes(buf: Slice[U8]) -> RtcpSdes ! RtspError {
+	let hdr = try ParseRtcpHeader(buf)
+	if hdr.packetType != RTCP_PT_SDES {
+		return .Err(NewRtspError(.InvalidHeader, "rtsp: expected RTCP SDES (202)"))
+	}
+	if hdr.countOrFmt == 0u8 || !HasBytes(hdr.totalLen, 0, 8) {
+		return .Err(NewRtspError(.TruncatedPacket, "rtsp: empty or truncated RTCP SDES"))
+	}
+	let ssrc = GetU32Be(buf, 4)
+	var off: I64 = 8
+	var cname = ""
+	for off < hdr.totalLen {
+		let itemType = buf[off]
+		if itemType == 0u8 {
+			break
+		}
+		if !HasBytes(hdr.totalLen, off, 2) {
+			return .Err(NewRtspError(.TruncatedPacket, "rtsp: truncated RTCP SDES item"))
+		}
+		let itemLen = buf[off + 1] as I64
+		if !HasBytes(hdr.totalLen, off + 2, itemLen) {
+			return .Err(NewRtspError(.TruncatedPacket, "rtsp: RTCP SDES item exceeds packet length"))
+		}
+		if itemType == 1u8 {
+			cname = String.FromBytes(buf[off + 2..off + 2 + itemLen])
+		}
+		off += 2 + itemLen
+	}
+	.Ok(RtcpSdes{ ssrc: ssrc; cname: cname })
+}
+
+/// RTCP BYE packet (PT=203).
+pub struct RtcpBye {
+	pub ssrcs: List[U32]
+	pub reason: String
+}
+
+pub fun BuildRtcpBye(bye: RtcpBye) -> List[U8] ! RtspError {
+	let sc = bye.ssrcs.Len()
+	if sc > 31 {
+		return .Err(NewRtspError(.InvalidHeader, "rtsp: RTCP BYE SSRC count > 31"))
+	}
+	let rb = bye.reason.Bytes()
+	if rb.Len() > 255 {
+		return .Err(NewRtspError(.PayloadTooLarge, "rtsp: RTCP BYE reason exceeds 255 bytes"))
+	}
+	let reasonBytes = if rb.Len() > 0 { 1 + rb.Len() } else { 0 }
+	let raw = 4 + sc * 4 + reasonBytes
+	let pad = 4 - (raw & 3) & 3
+	let total = raw + pad
+	let out = List[U8].WithCapacity(total)
+	out.Push(0x80u8 | (sc as U8))
+	out.Push(RTCP_PT_BYE)
+	AppendU16Be(out, (total / 4 - 1) as U16)
+	var i: I64 = 0
+	for i < sc {
+		AppendU32Be(out, bye.ssrcs[i])
+		i += 1
+	}
+	if rb.Len() > 0 {
+		out.Push(rb.Len() as U8)
+		AppendSlice(out, rb)
+	}
+	var k: I64 = 0
+	for k < pad {
+		out.Push(0u8)
+		k += 1
+	}
+	.Ok(out)
+}
+
+pub fun ParseRtcpBye(buf: Slice[U8]) -> RtcpBye ! RtspError {
+	let hdr = try ParseRtcpHeader(buf)
+	if hdr.packetType != RTCP_PT_BYE {
+		return .Err(NewRtspError(.InvalidHeader, "rtsp: expected RTCP BYE (203)"))
+	}
+	let sc = hdr.countOrFmt as I64
+	if !HasBytes(hdr.totalLen, 4, sc * 4) {
+		return .Err(NewRtspError(.TruncatedPacket, "rtsp: truncated RTCP BYE SSRC list"))
+	}
+	let ssrcs = List[U32].WithCapacity(sc)
+	var i: I64 = 0
+	for i < sc {
+		ssrcs.Push(GetU32Be(buf, 4 + i * 4))
+		i += 1
+	}
+	let off = 4 + sc * 4
+	var reason = ""
+	if HasBytes(hdr.totalLen, off, 1) {
+		let rLen = buf[off] as I64
+		if rLen > 0 {
+			if !HasBytes(hdr.totalLen, off + 1, rLen) {
+				return .Err(NewRtspError(.TruncatedPacket, "rtsp: truncated RTCP BYE reason"))
+			}
+			reason = String.FromBytes(buf[off + 1..off + 1 + rLen])
+		}
+	}
+	.Ok(RtcpBye{ ssrcs: ssrcs; reason: reason })
+}
+
+/// RTCP Generic NACK (RFC 4585, PT=205, FMT=1).
+pub struct RtcpNack {
+	pub senderSsrc: U32
+	pub mediaSsrc: U32
+	pub pid: U16
+	pub blp: U16
+}
+
+pub fun BuildRtcpNack(nack: RtcpNack) -> List[U8] {
+	let out = List[U8].WithCapacity(16)
+	out.Push(0x80u8 | RTCP_FMT_NACK)
+	out.Push(RTCP_PT_RTPFB)
+	AppendU16Be(out, 3u16) // 16 bytes
+	AppendU32Be(out, nack.senderSsrc)
+	AppendU32Be(out, nack.mediaSsrc)
+	AppendU16Be(out, nack.pid)
+	AppendU16Be(out, nack.blp)
+	out
+}
+
+pub fun ParseRtcpNack(buf: Slice[U8]) -> RtcpNack ! RtspError {
+	let hdr = try ParseRtcpHeader(buf)
+	if hdr.packetType != RTCP_PT_RTPFB || hdr.countOrFmt != RTCP_FMT_NACK {
+		return .Err(NewRtspError(.InvalidHeader, "rtsp: expected RTCP NACK (PT=205, FMT=1)"))
+	}
+	if !HasBytes(hdr.totalLen, 0, 16) {
+		return .Err(NewRtspError(.TruncatedPacket, "rtsp: truncated RTCP NACK (< 16 bytes)"))
+	}
+	.Ok(RtcpNack{
+		senderSsrc: GetU32Be(buf, 4)
+		mediaSsrc: GetU32Be(buf, 8)
+		pid: GetU16Be(buf, 12)
+		blp: GetU16Be(buf, 14)
+	})
+}
+
+/// RTCP Picture Loss Indication (RFC 4585, PT=206, FMT=1).
+pub struct RtcpPli {
+	pub senderSsrc: U32
+	pub mediaSsrc: U32
+}
+
+pub fun BuildRtcpPli(pli: RtcpPli) -> List[U8] {
+	let out = List[U8].WithCapacity(12)
+	out.Push(0x80u8 | RTCP_FMT_PLI)
+	out.Push(RTCP_PT_PSFB)
+	AppendU16Be(out, 2u16) // 12 bytes
+	AppendU32Be(out, pli.senderSsrc)
+	AppendU32Be(out, pli.mediaSsrc)
+	out
+}
+
+pub fun ParseRtcpPli(buf: Slice[U8]) -> RtcpPli ! RtspError {
+	let hdr = try ParseRtcpHeader(buf)
+	if hdr.packetType != RTCP_PT_PSFB || hdr.countOrFmt != RTCP_FMT_PLI {
+		return .Err(NewRtspError(.InvalidHeader, "rtsp: expected RTCP PLI (PT=206, FMT=1)"))
+	}
+	if !HasBytes(hdr.totalLen, 0, 12) {
+		return .Err(NewRtspError(.TruncatedPacket, "rtsp: truncated RTCP PLI (< 12 bytes)"))
+	}
+	.Ok(RtcpPli{ senderSsrc: GetU32Be(buf, 4); mediaSsrc: GetU32Be(buf, 8) })
+}

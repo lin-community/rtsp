@@ -1,0 +1,321 @@
+//! RFC 6184 H.264 FU-A / STAP-A packetization & depacketization, and bounded live GOP cache.
+
+/// H.264 NAL unit types (RFC 6184).
+pub const H264_NALU_IDR: U8 = 5u8
+pub const H264_NALU_SPS: U8 = 7u8
+pub const H264_NALU_PPS: U8 = 8u8
+pub const H264_NALU_STAP_A: U8 = 24u8
+pub const H264_NALU_FU_A: U8 = 28u8
+
+/// Hard maximum reassembled H.264 NALU size (4 MiB) to defend against frame bombs.
+pub const MAX_NALU_BYTES: I64 = 4194304
+
+/// Hard maximum frames retained in a single GOP cache.
+pub const MAX_GOP_FRAMES: I64 = 300
+
+/// Hard maximum total bytes retained in a single GOP cache (16 MiB).
+pub const MAX_GOP_BYTES: I64 = 16777216
+
+// --- H.264 RFC 6184 FU-A / STAP-A ---
+
+/// Fragments an H.264 NAL unit into RFC 6184 RTP payloads (single NALU or FU-A fragments).
+pub fun FragmentH264FuA(nalu: Slice[U8], maxPayload: I64) -> List[List[U8]] ! RtspError {
+	let n = nalu.Len()
+	if n < 1 {
+		return .Err(NewRtspError(.InvalidPayload, "rtsp: empty H.264 NALU"))
+	}
+	if n > MAX_NALU_BYTES {
+		return .Err(NewRtspError(.PayloadTooLarge, "rtsp: H.264 NALU exceeds MAX_NALU_BYTES (4 MiB)"))
+	}
+	if maxPayload < 3 {
+		return .Err(NewRtspError(.InvalidHeader, "rtsp: FU-A maxPayload must be >= 3"))
+	}
+	let out = List[List[U8]].New()
+	if n <= maxPayload {
+		let pkt = List[U8].WithCapacity(n)
+		AppendSlice(pkt, nalu)
+		out.Push(pkt)
+		return .Ok(out)
+	}
+
+	let nalHdr = nalu[0]
+	let fuIndicator = (nalHdr & 0xE0u8) | H264_NALU_FU_A
+	let nalType = nalHdr & 0x1Fu8
+	let chunkCap = maxPayload - 2
+	var off: I64 = 1
+	var first = true
+
+	for off < n {
+		let rem = n - off
+		let take = if rem > chunkCap { chunkCap } else { rem }
+		let last = rem == take
+		var fuHeader = nalType
+		if first {
+			fuHeader = fuHeader | 0x80u8
+		}
+		if last {
+			fuHeader = fuHeader | 0x40u8
+		}
+		let pkt = List[U8].WithCapacity(2 + take)
+		pkt.Push(fuIndicator)
+		pkt.Push(fuHeader)
+		AppendSlice(pkt, nalu[off..off + take])
+		out.Push(pkt)
+		off += take
+		first = false
+	}
+	.Ok(out)
+}
+
+/// Stateful RFC 6184 H.264 RTP depacketizer supporting Single-NALU, STAP-A, and FU-A reassembly.
+/// Enforces `MAX_NALU_BYTES = 4 MiB` and cleanly recovers from lost FU-A fragments.
+pub struct H264Depacketizer {
+	inFuA: Bool
+	expectedSeq: U16
+	buf: List[U8]
+	droppedIncomplete: I64
+}
+
+def H264Depacketizer {
+	pub fun New() -> H264Depacketizer {
+		H264Depacketizer{
+			inFuA: false
+			expectedSeq: 0u16
+			buf: List[U8].WithCapacity(4096)
+			droppedIncomplete: 0
+		}
+	}
+
+	pub fun Reset(var self) {
+		self.inFuA = false
+		self.buf.Clear()
+	}
+
+	pub fun DroppedIncomplete(self) -> I64 {
+		self.droppedIncomplete
+	}
+
+	fun FeedStapA(var self, payload: Slice[U8], out: List[List[U8]]) -> Unit ! RtspError {
+		if self.inFuA {
+			self.droppedIncomplete += 1
+			self.Reset()
+		}
+		let n = payload.Len()
+		var off: I64 = 1
+		for off < n {
+			if !HasBytes(n, off, 2) {
+				return .Err(NewRtspError(.TruncatedPacket, "rtsp: truncated STAP-A NALU size"))
+			}
+			let sz = GetU16Be(payload, off) as I64
+			off += 2
+			if sz == 0 || !HasBytes(n, off, sz) {
+				return .Err(NewRtspError(.InvalidPayload, "rtsp: invalid STAP-A NALU length"))
+			}
+			let nalu = List[U8].WithCapacity(sz)
+			AppendSlice(nalu, payload[off..off + sz])
+			out.Push(nalu)
+			off += sz
+		}
+		.Ok(.())
+	}
+
+	@Inline
+	fun FeedFuA(var self, seq: U16, payload: Slice[U8], out: List[List[U8]]) -> Unit ! RtspError {
+		let n = payload.Len()
+		if !HasBytes(n, 0, 2) {
+			return .Err(NewRtspError(.TruncatedPacket, "rtsp: truncated FU-A header (< 2 bytes)"))
+		}
+		let fuInd = payload[0]
+		let fuHdr = payload[1]
+		let isStart = (fuHdr & 0x80u8) != 0u8
+		let isEnd = (fuHdr & 0x40u8) != 0u8
+		if isStart && isEnd {
+			return .Err(NewRtspError(.InvalidPayload, "rtsp: FU-A packet cannot set both S and E"))
+		}
+		let frag = payload[2..n]
+		let fragLen = frag.Len()
+
+		if isStart {
+			if self.inFuA {
+				self.droppedIncomplete += 1
+			}
+			self.buf.Clear()
+			if MAX_NALU_BYTES - 1 < fragLen {
+				self.inFuA = false
+				return .Err(NewRtspError(.PayloadTooLarge, "rtsp: FU-A start exceeds MAX_NALU_BYTES"))
+			}
+			let reconstructedHdr = (fuInd & 0xE0u8) | (fuHdr & 0x1Fu8)
+			self.buf.Push(reconstructedHdr)
+			AppendSlice(self.buf, frag)
+			self.inFuA = true
+			self.expectedSeq = seq + 1u16
+			return .Ok(.())
+		}
+
+		if !self.inFuA {
+			// Orphan continuation/end fragment after packet loss: safely drop.
+			self.droppedIncomplete += 1
+			return .Ok(.())
+		}
+		if seq != self.expectedSeq {
+			// Sequence gap detected: drop partial frame cleanly and wait for next start fragment.
+			self.droppedIncomplete += 1
+			self.Reset()
+			return .Ok(.())
+		}
+		if MAX_NALU_BYTES - self.buf.Len() < fragLen {
+			self.Reset()
+			return .Err(NewRtspError(.PayloadTooLarge, "rtsp: reassembled H.264 NALU exceeds MAX_NALU_BYTES (4 MiB)"))
+		}
+		AppendSlice(self.buf, frag)
+		self.expectedSeq = seq + 1u16
+
+		if isEnd {
+			let completed = List[U8].WithCapacity(self.buf.Len())
+			completed.AppendSlice(self.buf.AsSlice())
+			self.Reset()
+			out.Push(completed)
+		}
+		.Ok(.())
+	}
+
+	/// Feeds one RTP H.264 payload with its RTP sequence number and appends any completed NALUs to `out`.
+	pub fun FeedInto(var self, seq: U16, payload: Slice[U8], out: List[List[U8]]) -> Unit ! RtspError {
+		let n = payload.Len()
+		if n < 1 {
+			return .Err(NewRtspError(.TruncatedPacket, "rtsp: empty H.264 RTP payload"))
+		}
+		let nalType = payload[0] & 0x1Fu8
+
+		// Single NALU (1..23)
+		if nalType >= 1u8 && nalType <= 23u8 {
+			if self.inFuA {
+				self.droppedIncomplete += 1
+				self.Reset()
+			}
+			if n > MAX_NALU_BYTES {
+				return .Err(NewRtspError(.PayloadTooLarge, "rtsp: single NALU exceeds MAX_NALU_BYTES"))
+			}
+			let nalu = List[U8].WithCapacity(n)
+			AppendSlice(nalu, payload)
+			out.Push(nalu)
+			return .Ok(.())
+		}
+		if nalType == H264_NALU_STAP_A {
+			return self.FeedStapA(payload, out)
+		}
+		if nalType == H264_NALU_FU_A {
+			return self.FeedFuA(seq, payload, out)
+		}
+		.Err(NewRtspError(.InvalidPayload, "rtsp: unsupported H.264 RTP NAL unit type"))
+	}
+
+	/// Convenience wrapper returning newly completed NALUs from one RTP payload.
+	pub fun Feed(var self, seq: U16, payload: Slice[U8]) -> List[List[U8]] ! RtspError {
+		let out = List[List[U8]].New()
+		try self.FeedInto(seq, payload, out)
+		.Ok(out)
+	}
+}
+
+// --- Bounded GOP Cache for Instant First-Frame Playback ---
+
+/// Single cached video frame inside `GopCache`.
+pub struct GopFrame {
+	pub timestamp: U32
+	pub isKeyFrame: Bool
+	pub data: List[U8]
+}
+
+/// Bounded live GOP cache (`MAX_GOP_FRAMES = 300`, `MAX_GOP_BYTES = 16 MiB`).
+/// Rotates automatically on every new keyframe (IDR) so late-joining clients get instant playback.
+pub struct GopCache {
+	sps: List[U8]
+	pps: List[U8]
+	frames: List[GopFrame]
+	totalBytes: I64
+	hasKeyFrame: Bool
+}
+
+def GopCache {
+	pub fun New() -> GopCache {
+		GopCache{
+			sps: List[U8].New()
+			pps: List[U8].New()
+			frames: List[GopFrame].New()
+			totalBytes: 0
+			hasKeyFrame: false
+		}
+	}
+
+	pub fun SetSpsPps(var self, sps: Slice[U8], pps: Slice[U8]) -> Unit ! RtspError {
+		if sps.Len() > MAX_NALU_BYTES || pps.Len() > MAX_NALU_BYTES {
+			return .Err(NewRtspError(.PayloadTooLarge, "rtsp: SPS/PPS exceeds MAX_NALU_BYTES"))
+		}
+		self.sps.Clear()
+		AppendSlice(self.sps, sps)
+		self.pps.Clear()
+		AppendSlice(self.pps, pps)
+		.Ok(.())
+	}
+
+	pub fun Sps(self) -> Slice[U8] {
+		self.sps.AsSlice()
+	}
+
+	pub fun Pps(self) -> Slice[U8] {
+		self.pps.AsSlice()
+	}
+
+	pub fun FrameCount(self) -> I64 {
+		self.frames.Len()
+	}
+
+	pub fun TotalBytes(self) -> I64 {
+		self.totalBytes
+	}
+
+	pub fun Frames(self) -> Slice[GopFrame] {
+		self.frames.AsSlice()
+	}
+
+	/// Pushes an H.264 NALU into the GOP cache.
+	/// SPS (7) and PPS (8) update cached parameter sets; IDR (5) rotates the GOP cleanly.
+	pub fun PushNalu(var self, timestamp: U32, nalu: Slice[U8]) -> Bool ! RtspError {
+		let n = nalu.Len()
+		if n < 1 {
+			return .Err(NewRtspError(.InvalidPayload, "rtsp: empty NALU for GOP cache"))
+		}
+		if n > MAX_NALU_BYTES {
+			return .Err(NewRtspError(.PayloadTooLarge, "rtsp: NALU exceeds MAX_NALU_BYTES"))
+		}
+		let nalType = nalu[0] & 0x1Fu8
+		if nalType == H264_NALU_SPS {
+			self.sps.Clear()
+			AppendSlice(self.sps, nalu)
+			return .Ok(true)
+		}
+		if nalType == H264_NALU_PPS {
+			self.pps.Clear()
+			AppendSlice(self.pps, nalu)
+			return .Ok(true)
+		}
+		let isIdr = nalType == H264_NALU_IDR
+		if isIdr {
+			self.frames.Clear()
+			self.totalBytes = 0
+			self.hasKeyFrame = true
+		} else if !self.hasKeyFrame {
+			// Wait for the first keyframe before caching delta frames.
+			return .Ok(false)
+		}
+		if self.frames.Len() >= MAX_GOP_FRAMES || MAX_GOP_BYTES - self.totalBytes < n {
+			return .Ok(false)
+		}
+		let copy = List[U8].WithCapacity(n)
+		AppendSlice(copy, nalu)
+		self.frames.Push(GopFrame{ timestamp: timestamp; isKeyFrame: isIdr; data: copy })
+		self.totalBytes += n
+		.Ok(true)
+	}
+}

@@ -1,0 +1,239 @@
+//! RFC 3550 RTP packet parser and zero-alloc writer.
+//! 100% safe pure Lin with overflow-safe subtraction bounds throughout.
+
+/// Fixed minimum RTP header size in bytes.
+pub const RTP_MIN_HEADER_LEN: I64 = 12
+
+/// Required RTP/RTCP protocol version (2).
+pub const RTP_VERSION: U8 = 2u8
+
+/// Maximum CSRC count encoded in 4-bit CC field.
+pub const RTP_MAX_CSRC: I64 = 15
+
+/// Parsed RFC 3550 RTP packet header and bounded payload offsets.
+pub struct RtpHeader {
+	pub version: U8
+	pub padding: Bool
+	pub extension: Bool
+	pub csrcCount: U8
+	pub marker: Bool
+	pub payloadType: U8
+	pub sequenceNumber: U16
+	pub timestamp: U32
+	pub ssrc: U32
+	pub csrcs: Array[U32, 15]
+	pub extProfile: U16
+	pub extOffset: I64
+	pub extLen: I64
+	pub paddingLen: U8
+	pub payloadOffset: I64
+	pub payloadLen: I64
+}
+
+def RtpHeader {
+	pub fun New(payloadType: U8, seq: U16, timestamp: U32, ssrc: U32, marker: Bool) -> RtpHeader {
+		RtpHeader{
+			version: RTP_VERSION
+			padding: false
+			extension: false
+			csrcCount: 0u8
+			marker: marker
+			payloadType: payloadType & 0x7Fu8
+			sequenceNumber: seq
+			timestamp: timestamp
+			ssrc: ssrc
+			csrcs: Array.Zero()
+			extProfile: 0u16
+			extOffset: 0
+			extLen: 0
+			paddingLen: 0u8
+			payloadOffset: RTP_MIN_HEADER_LEN
+			payloadLen: 0
+		}
+	}
+
+	/// Returns the bounded RTP payload sub-slice from `buf`.
+	pub fun PayloadSlice(self, buf: Slice[U8]) -> Slice[U8] ! RtspError {
+		if !HasBytes(buf.Len(), self.payloadOffset, self.payloadLen) {
+			return .Err(NewRtspError(.TruncatedPacket, "rtsp: RTP payload slice out of bounds"))
+		}
+		.Ok(buf[self.payloadOffset..self.payloadOffset + self.payloadLen])
+	}
+}
+
+/// Parses and strictly validates an RFC 3550 RTP packet without heap allocation.
+pub fun ParseRtpPacket(buf: Slice[U8]) -> RtpHeader ! RtspError {
+	let n = buf.Len()
+	if !HasBytes(n, 0, RTP_MIN_HEADER_LEN) {
+		return .Err(NewRtspError(.TruncatedPacket, "rtsp: truncated RTP packet (< 12 bytes)"))
+	}
+	let b0 = buf[0]
+	let version = (b0 >> 6u8) & 0x03u8
+	if version != RTP_VERSION {
+		return .Err(NewRtspError(.InvalidVersion, "rtsp: RTP version != 2"))
+	}
+	let b1 = buf[1]
+	let marker = ((b1 >> 7u8) & 0x01u8) != 0u8
+	let pt = b1 & 0x7Fu8
+	let seq = GetU16Be(buf, 2)
+	let ts = GetU32Be(buf, 4)
+	let ssrc = GetU32Be(buf, 8)
+
+	// Fast path: standard 12-byte RTP header with no CSRC, no extension, no padding.
+	if b0 == 0x80u8 {
+		return .Ok(RtpHeader{
+			version: RTP_VERSION
+			padding: false
+			extension: false
+			csrcCount: 0u8
+			marker: marker
+			payloadType: pt
+			sequenceNumber: seq
+			timestamp: ts
+			ssrc: ssrc
+			csrcs: Array.Zero()
+			extProfile: 0u16
+			extOffset: 0
+			extLen: 0
+			paddingLen: 0u8
+			payloadOffset: RTP_MIN_HEADER_LEN
+			payloadLen: n - RTP_MIN_HEADER_LEN
+		})
+	}
+
+	let padding = ((b0 >> 5u8) & 0x01u8) != 0u8
+	let extension = ((b0 >> 4u8) & 0x01u8) != 0u8
+	let cc = b0 & 0x0Fu8
+
+	var off: I64 = RTP_MIN_HEADER_LEN
+	let csrcBytes = cc as I64 * 4
+	if !HasBytes(n, off, csrcBytes) {
+		return .Err(NewRtspError(.TruncatedPacket, "rtsp: RTP packet truncated in CSRC list"))
+	}
+	var csrcs: Array[U32, 15] = Array.Zero()
+	var i: I64 = 0
+	for i < cc as I64 {
+		csrcs[i] = GetU32Be(buf, off + i * 4)
+		i += 1
+	}
+	off += csrcBytes
+
+	var extProfile: U16 = 0u16
+	var extOffset: I64 = 0
+	var extLen: I64 = 0
+	if extension {
+		if !HasBytes(n, off, 4) {
+			return .Err(NewRtspError(.TruncatedPacket, "rtsp: RTP packet truncated in extension header"))
+		}
+		extProfile = GetU16Be(buf, off)
+		let extWords = GetU16Be(buf, off + 2) as I64
+		let extBytes = extWords * 4
+		off += 4
+		if !HasBytes(n, off, extBytes) {
+			return .Err(NewRtspError(.TruncatedPacket, "rtsp: RTP extension payload exceeds packet length"))
+		}
+		extOffset = off
+		extLen = extBytes
+		off += extBytes
+	}
+
+	let remAfterHdr = n - off
+	var padLen: U8 = 0u8
+	if padding {
+		if remAfterHdr < 1 {
+			return .Err(NewRtspError(.InvalidPadding, "rtsp: RTP padding bit set with zero remaining bytes"))
+		}
+		padLen = buf[n - 1]
+		if padLen == 0u8 || padLen as I64 > remAfterHdr {
+			return .Err(NewRtspError(.InvalidPadding, "rtsp: RTP padding length out of bounds"))
+		}
+	}
+
+	let payloadLen = remAfterHdr - padLen as I64
+	.Ok(RtpHeader{
+		version: version
+		padding: padding
+		extension: extension
+		csrcCount: cc
+		marker: marker
+		payloadType: pt
+		sequenceNumber: seq
+		timestamp: ts
+		ssrc: ssrc
+		csrcs: csrcs
+		extProfile: extProfile
+		extOffset: extOffset
+		extLen: extLen
+		paddingLen: padLen
+		payloadOffset: off
+		payloadLen: payloadLen
+	})
+}
+
+/// Encodes an RTP packet (header + optional CSRCs + payload + optional padding) into `dst` with zero allocations.
+pub fun WriteRtpPacketInto(hdr: RtpHeader, payload: Slice[U8], dst: Slice[U8]) -> I64 ! RtspError {
+	if hdr.version != RTP_VERSION {
+		return .Err(NewRtspError(.InvalidVersion, "rtsp: RTP version must be 2"))
+	}
+	if hdr.csrcCount > 15u8 || hdr.payloadType > 127u8 {
+		return .Err(NewRtspError(.InvalidHeader, "rtsp: RTP CSRC count or payload type out of range"))
+	}
+	if hdr.padding && hdr.paddingLen == 0u8 {
+		return .Err(NewRtspError(.InvalidPadding, "rtsp: RTP padding length must be >= 1 when padding is set"))
+	}
+	let cc = hdr.csrcCount as I64
+	let padLen = if hdr.padding {
+		hdr.paddingLen as I64
+	} else {
+		0
+	}
+	let pLen = payload.Len()
+	let hdrBytes = RTP_MIN_HEADER_LEN + cc * 4
+	if !HasBytes(dst.Len(), 0, hdrBytes) || !HasBytes(dst.Len(), hdrBytes, pLen) ||
+			!HasBytes(dst.Len(), hdrBytes + pLen, padLen) {
+		return .Err(NewRtspError(.BufferTooSmall, "rtsp: destination buffer too small for RTP packet"))
+	}
+	let pBit: U8 = if hdr.padding { 0x20u8 } else { 0u8 }
+	let mBit: U8 = if hdr.marker { 0x80u8 } else { 0u8 }
+	dst[0] = (RTP_VERSION << 6u8) | pBit | (hdr.csrcCount & 0x0Fu8)
+	dst[1] = mBit | (hdr.payloadType & 0x7Fu8)
+	PutU16Be(dst, 2, hdr.sequenceNumber)
+	PutU32Be(dst, 4, hdr.timestamp)
+	PutU32Be(dst, 8, hdr.ssrc)
+	var i: I64 = 0
+	for i < cc {
+		PutU32Be(dst, RTP_MIN_HEADER_LEN + i * 4, hdr.csrcs[i])
+		i += 1
+	}
+	if pLen > 0 {
+		CopySliceBytesUnrolled(dst[hdrBytes..hdrBytes + pLen], payload)
+	}
+	if padLen > 0 {
+		var k: I64 = 0
+		for k < padLen - 1 {
+			dst[hdrBytes + pLen + k] = 0u8
+			k += 1
+		}
+		dst[hdrBytes + pLen + padLen - 1] = hdr.paddingLen
+	}
+	.Ok(hdrBytes + pLen + padLen)
+}
+
+/// Allocates and encodes an RTP packet into a `List[U8]`.
+pub fun BuildRtpPacket(hdr: RtpHeader, payload: Slice[U8]) -> List[U8] ! RtspError {
+	let cc = hdr.csrcCount as I64
+	let padLen = if hdr.padding {
+		hdr.paddingLen as I64
+	} else {
+		0
+	}
+	let total = RTP_MIN_HEADER_LEN + cc * 4 + payload.Len() + padLen
+	let out = List[U8].WithCapacity(total)
+	var i: I64 = 0
+	for i < total {
+		out.Push(0u8)
+		i += 1
+	}
+	_ = try WriteRtpPacketInto(hdr, payload, out.AsSlice())
+	.Ok(out)
+}
